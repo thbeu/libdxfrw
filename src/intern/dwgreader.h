@@ -771,8 +771,8 @@ protected:
     DwgFrameMapLease() = default;
     DwgFrameMapLease(const DwgFrameMapLease &) = delete;
     DwgFrameMapLease &operator=(const DwgFrameMapLease &) = delete;
-    DwgFrameMapLease(DwgFrameMapLease &&) noexcept = default;
-    DwgFrameMapLease &operator=(DwgFrameMapLease &&) noexcept = default;
+    DwgFrameMapLease(DwgFrameMapLease &&) = default;
+    DwgFrameMapLease &operator=(DwgFrameMapLease &&) = default;
 
     [[nodiscard]] bool isDetached() const noexcept {
       return node.has_value() && !node->empty();
@@ -840,8 +840,8 @@ protected:
     DwgStagedFrame() = default;
     DwgStagedFrame(const DwgStagedFrame &) = delete;
     DwgStagedFrame &operator=(const DwgStagedFrame &) = delete;
-    DwgStagedFrame(DwgStagedFrame &&) noexcept = default;
-    DwgStagedFrame &operator=(DwgStagedFrame &&) noexcept = default;
+    DwgStagedFrame(DwgStagedFrame &&) = default;
+    DwgStagedFrame &operator=(DwgStagedFrame &&) = default;
 
     [[nodiscard]] bool hasDetachedLease() const noexcept {
       return lease.has_value() && lease->isDetached();
@@ -855,8 +855,8 @@ protected:
     StagedAttribState() = default;
     StagedAttribState(const StagedAttribState &) = delete;
     StagedAttribState &operator=(const StagedAttribState &) = delete;
-    StagedAttribState(StagedAttribState &&) noexcept = default;
-    StagedAttribState &operator=(StagedAttribState &&) noexcept = default;
+    StagedAttribState(StagedAttribState &&) = default;
+    StagedAttribState &operator=(StagedAttribState &&) = default;
   };
 
   struct PendingInsertState {
@@ -867,8 +867,8 @@ protected:
     PendingInsertState() = default;
     PendingInsertState(const PendingInsertState &) = delete;
     PendingInsertState &operator=(const PendingInsertState &) = delete;
-    PendingInsertState(PendingInsertState &&) noexcept = default;
-    PendingInsertState &operator=(PendingInsertState &&) noexcept = default;
+    PendingInsertState(PendingInsertState &&) = default;
+    PendingInsertState &operator=(PendingInsertState &&) = default;
   };
 
   struct OrphanAttribState {
@@ -877,8 +877,8 @@ protected:
     OrphanAttribState() = default;
     OrphanAttribState(const OrphanAttribState &) = delete;
     OrphanAttribState &operator=(const OrphanAttribState &) = delete;
-    OrphanAttribState(OrphanAttribState &&) noexcept = default;
-    OrphanAttribState &operator=(OrphanAttribState &&) noexcept = default;
+    OrphanAttribState(OrphanAttribState &&) = default;
+    OrphanAttribState &operator=(OrphanAttribState &&) = default;
   };
 
   struct StagedSeqEndState {
@@ -888,8 +888,8 @@ protected:
     StagedSeqEndState() = default;
     StagedSeqEndState(const StagedSeqEndState &) = delete;
     StagedSeqEndState &operator=(const StagedSeqEndState &) = delete;
-    StagedSeqEndState(StagedSeqEndState &&) noexcept = default;
-    StagedSeqEndState &operator=(StagedSeqEndState &&) noexcept = default;
+    StagedSeqEndState(StagedSeqEndState &&) = default;
+    StagedSeqEndState &operator=(StagedSeqEndState &&) = default;
   };
 
   struct StagedVertexState {
@@ -899,8 +899,8 @@ protected:
     StagedVertexState() = default;
     StagedVertexState(const StagedVertexState &) = delete;
     StagedVertexState &operator=(const StagedVertexState &) = delete;
-    StagedVertexState(StagedVertexState &&) noexcept = default;
-    StagedVertexState &operator=(StagedVertexState &&) noexcept = default;
+    StagedVertexState(StagedVertexState &&) = default;
+    StagedVertexState &operator=(StagedVertexState &&) = default;
   };
 
   struct PendingPolylineState {
@@ -911,8 +911,8 @@ protected:
     PendingPolylineState() = default;
     PendingPolylineState(const PendingPolylineState &) = delete;
     PendingPolylineState &operator=(const PendingPolylineState &) = delete;
-    PendingPolylineState(PendingPolylineState &&) noexcept = default;
-    PendingPolylineState &operator=(PendingPolylineState &&) noexcept = default;
+    PendingPolylineState(PendingPolylineState &&) = default;
+    PendingPolylineState &operator=(PendingPolylineState &&) = default;
   };
 
   struct OrphanPolylineVertexState {
@@ -922,9 +922,9 @@ protected:
     OrphanPolylineVertexState(const OrphanPolylineVertexState &) = delete;
     OrphanPolylineVertexState &
     operator=(const OrphanPolylineVertexState &) = delete;
-    OrphanPolylineVertexState(OrphanPolylineVertexState &&) noexcept = default;
+    OrphanPolylineVertexState(OrphanPolylineVertexState &&) = default;
     OrphanPolylineVertexState &
-    operator=(OrphanPolylineVertexState &&) noexcept = default;
+    operator=(OrphanPolylineVertexState &&) = default;
   };
 
   struct DwgPreparedInsertCommit {

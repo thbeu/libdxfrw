@@ -11608,8 +11608,8 @@ DRW_Attrib& DRW_Attrib::operator=(const DRW_Attrib& o) {
     }
     return *this;
 }
-DRW_Attrib::DRW_Attrib(DRW_Attrib&&) noexcept = default;
-DRW_Attrib& DRW_Attrib::operator=(DRW_Attrib&&) noexcept = default;
+DRW_Attrib::DRW_Attrib(DRW_Attrib&&) = default;
+DRW_Attrib& DRW_Attrib::operator=(DRW_Attrib&&) = default;
 
 bool DRW_Attrib::hasAmbiguousLegacyEmbeddedXData() const {
     return dxfEmbeddedMarker == EmbeddedDxfMarker::Legacy100
@@ -11646,9 +11646,9 @@ DRW_GeoPositionMarker& DRW_GeoPositionMarker::operator=(
     return *this;
 }
 DRW_GeoPositionMarker::DRW_GeoPositionMarker(
-    DRW_GeoPositionMarker&&) noexcept = default;
+    DRW_GeoPositionMarker&&) = default;
 DRW_GeoPositionMarker& DRW_GeoPositionMarker::operator=(
-    DRW_GeoPositionMarker&&) noexcept = default;
+    DRW_GeoPositionMarker&&) = default;
 
 namespace {
 static bool parseEmbeddedMTextEntityMode(DRW::Version version, dwgBuffer *buf,

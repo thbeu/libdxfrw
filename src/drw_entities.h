@@ -1136,8 +1136,8 @@ public:
     ~DRW_GeoPositionMarker() override;
     DRW_GeoPositionMarker(const DRW_GeoPositionMarker&);
     DRW_GeoPositionMarker& operator=(const DRW_GeoPositionMarker&);
-    DRW_GeoPositionMarker(DRW_GeoPositionMarker&&) noexcept;
-    DRW_GeoPositionMarker& operator=(DRW_GeoPositionMarker&&) noexcept;
+    DRW_GeoPositionMarker(DRW_GeoPositionMarker&&);
+    DRW_GeoPositionMarker& operator=(DRW_GeoPositionMarker&&);
     void applyExtrusion() override {}
 
 protected:
@@ -1789,8 +1789,8 @@ public:
     ~DRW_Attrib() override;
     DRW_Attrib(const DRW_Attrib&);
     DRW_Attrib& operator=(const DRW_Attrib&);
-    DRW_Attrib(DRW_Attrib&&) noexcept;
-    DRW_Attrib& operator=(DRW_Attrib&&) noexcept;
+    DRW_Attrib(DRW_Attrib&&);
+    DRW_Attrib& operator=(DRW_Attrib&&);
 
 protected:
     void resetAttribDwgState();
