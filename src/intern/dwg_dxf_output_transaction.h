@@ -43,6 +43,13 @@ public:
 
     bool open();
     bool commit();
+    /// Inspect the flushed, closed private file before atomic publication.
+    /// Verification runs synchronously and must not change the staged file.
+    /// Rejection or an exception aborts the transaction, preserving the target.
+    /// The verifier is responsible for semantic and reread validation; this
+    /// class provides only the owned-stage publication boundary.
+    using StagedFileVerifier = bool (*)(const std::filesystem::path&, void*);
+    bool commitVerified(StagedFileVerifier verifier, void* context);
     void abort() noexcept;
 
     [[nodiscard]] bool isOpen() const noexcept { return m_stream.is_open(); }
@@ -50,25 +57,16 @@ public:
 
 private:
     bool createExclusiveTemporary();
-    bool temporaryIdentityMatches() const noexcept;
-    bool directoryIdentityMatchesPath() const noexcept;
-    bool flushFileToStorage() const noexcept;
-    bool flushParentDirectoryToStorage() const noexcept;
-    void closeExclusiveDescriptor() noexcept;
-    void closeDirectoryDescriptor() noexcept;
     bool publish();
+    bool finishWrite();
+    bool finishPublish();
 
     std::filesystem::path m_target;
     std::filesystem::path m_temporary;
     std::ios::openmode m_mode;
     std::ofstream m_stream;
-    int m_exclusiveDescriptor {-1};
-    int m_directoryDescriptor {-1};
-    // Mode of the file this write replaces, or -1 when it is a new file.
-    // Applied to the temporary immediately before the rename, so an overwrite
-    // keeps the permissions the target already had.
-    int m_targetMode {-1};
     bool m_committed {false};
+    bool m_finalizing {false};
 };
 
 #endif // DWG_DXF_OUTPUT_TRANSACTION_H

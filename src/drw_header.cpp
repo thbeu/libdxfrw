@@ -21,22 +21,7 @@
 #include "intern/dwgbuffer.h"
 #include "intern/dwgbufferw.h"
 #include "intern/dwgsafety.h"
-
-namespace {
-
-/// Resolve a $ACADVER spelling without touching the reader's state.
-/// DRW::Version is ordered by release with UNKNOWNV lowest, so the result is
-/// directly comparable.  The table is keyed by const char*, so it is scanned
-/// rather than looked up -- setVersion() scans it the same way.
-DRW::Version dxfVersionFromName(const std::string& name) {
-    for (const auto& [spelling, identifier] : DRW::dwgVersionStrings) {
-        if (name == spelling)
-            return identifier;
-    }
-    return DRW::UNKNOWNV;
-}
-
-} // namespace
+#include "intern/dwg_fixed_handles.h"
 
 DRW_Header::DRW_Header() {
     linetypeCtrl = layerCtrl = styleCtrl = dimstyleCtrl = appidCtrl = 0;
@@ -68,41 +53,13 @@ bool DRW_Header::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     case 1:
         curr->addString(code, reader->getUtf8String());
         if (name =="$ACADVER") {
-            // An unrecognised $ACADVER is reported, not fatal.  A file with NO
-            // $ACADVER reads fine, so refusing one that merely names a revision
-            // this build does not know was inconsistent -- and it discarded the
-            // whole drawing, including the $ACADVER string itself, which is the
-            // one piece of evidence a caller needs to decide what to do.
-            // getVersion() still reports UNKNOWNV for the caller to act on.
-            //
-            // Not refusing the file must not open a way to weaken it.  A
-            // revision decides how strictly the rest of the document is read:
-            // dxfTableEntryComplete and requiresDxfSelfHandle both take
-            // UNKNOWNV to mean "pre-R2000, no handle required".  So a second
-            // $ACADVER may raise the revision but never lower it, and two
-            // appended lines cannot turn the R2000+ structural checks off for
-            // the remainder of the file.  Refusing the file used to hide that
-            // path; not refusing it must not open it.
-            //
-            // Comparing before calling matters, because setVersion() clears
-            // the recorded version before it looks the new spelling up -- an
-            // unrecognised one would otherwise erase a recognised one on its
-            // way to failing.  Both spellings of a repeat are covered: a bare
-            // second group 1 continuing this record, and a whole second
-            // 9/$ACADVER record, which re-assigns `name` and so cannot be
-            // stopped by consuming it.
-            // vars["$ACADVER"] still reports the last spelling the file
-            // carried, which for such a file is not the one that decided the
-            // version.  That is deliberate: the variable reports what was
-            // read, getVersion() reports what was applied, and rewriting the
-            // former would hide the malformation from a caller trying to
-            // diagnose it.
-            const DRW::Version candidate = dxfVersionFromName(*curr->content.s);
-            if (!reader->hasSourceVersion()
-                || candidate > reader->getSourceVersion()) {
-                reader->setVersion(*curr->content.s, true);
-                version = reader->getVersion();
-            }
+            reader->setVersion(*curr->content.s, true);
+            version = reader->getVersion();
+            // An unrecognised $ACADVER is a format error, not an absent
+            // version.  Stop before the header callback can publish a
+            // partially interpreted document.
+            if (reader->getSourceVersion() == DRW::UNKNOWNV)
+                return false;
         }
         break;
     case 2:
@@ -672,7 +629,10 @@ void DRW_Header::write(const std::unique_ptr<dxfWriter>& writer, DRW::Version ve
             writer->writeInt16(70, 3);
         writer->writeString(9, "$DIMTXSTY");
         if (getStr("$DIMTXSTY", &varStr))
-            writer->writeUtf8String(7, varStr);
+            if (ver == DRW::AC1009)
+                writer->writeUtf8Caps(7, varStr);
+            else
+                writer->writeUtf8String(7, varStr);
         else
             writer->writeString(7, "STANDARD");
         writer->writeString(9, "$DIMAUNIT");
@@ -712,7 +672,10 @@ void DRW_Header::write(const std::unique_ptr<dxfWriter>& writer, DRW::Version ve
             writer->writeInt16(70, 0);
         writer->writeString(9, "$DIMLDRBLK");
         if (getStr("$DIMLDRBLK", &varStr))
-            writer->writeUtf8String(1, varStr);
+            if (ver == DRW::AC1009)
+                writer->writeUtf8Caps(1, varStr);
+            else
+                writer->writeUtf8String(1, varStr);
         else
             writer->writeString(1, "STANDARD");
     //verify if exist "$DIMLUNIT" or obsolete "$DIMUNIT" (pre v2000)
@@ -779,17 +742,26 @@ void DRW_Header::write(const std::unique_ptr<dxfWriter>& writer, DRW::Version ve
                 writer->writeInt16(70, 0);
             writer->writeString(9, "$DIMLTYPE");
             if (getStr("$DIMLTYPE", &varStr))
-                writer->writeUtf8String(6, varStr);
+                if (ver == DRW::AC1009)
+                    writer->writeUtf8Caps(6, varStr);
+                else
+                    writer->writeUtf8String(6, varStr);
             else
                 writer->writeString(6, "");
             writer->writeString(9, "$DIMLTEX1");
             if (getStr("$DIMLTEX1", &varStr))
-                writer->writeUtf8String(6, varStr);
+                if (ver == DRW::AC1009)
+                    writer->writeUtf8Caps(6, varStr);
+                else
+                    writer->writeUtf8String(6, varStr);
             else
                 writer->writeString(6, "");
             writer->writeString(9, "$DIMLTEX2");
             if (getStr("$DIMLTEX2", &varStr))
-                writer->writeUtf8String(6, varStr);
+                if (ver == DRW::AC1009)
+                    writer->writeUtf8Caps(6, varStr);
+                else
+                    writer->writeUtf8String(6, varStr);
             else
                 writer->writeString(6, "");
             if (ver > DRW::AC1021) {// and post v2007 dim vars
@@ -1056,7 +1028,10 @@ void DRW_Header::write(const std::unique_ptr<dxfWriter>& writer, DRW::Version ve
     if (ver > DRW::AC1009) {
     writer->writeString(9, "$UCSBASE");
     if (getStr("$UCSBASE", &varStr))
-        writer->writeUtf8String(2, varStr);
+        if (ver == DRW::AC1009)
+            writer->writeUtf8Caps(2, varStr);
+        else
+            writer->writeUtf8String(2, varStr);
     else
         writer->writeString(2, "");
 }
@@ -1101,7 +1076,10 @@ void DRW_Header::write(const std::unique_ptr<dxfWriter>& writer, DRW::Version ve
     if (ver > DRW::AC1009) { //begin post r12 UCS vars
         writer->writeString(9, "$UCSORTHOREF");
         if (getStr("$UCSORTHOREF", &varStr))
-            writer->writeUtf8String(2, varStr);
+            if (ver == DRW::AC1009)
+                writer->writeUtf8Caps(2, varStr);
+            else
+                writer->writeUtf8String(2, varStr);
         else
             writer->writeString(2, "");
         writer->writeString(9, "$UCSORTHOVIEW");
@@ -1171,7 +1149,10 @@ void DRW_Header::write(const std::unique_ptr<dxfWriter>& writer, DRW::Version ve
         }
         writer->writeString(9, "$PUCSBASE");
         if (getStr("$PUCSBASE", &varStr))
-            writer->writeUtf8String(2, varStr);
+            if (ver == DRW::AC1009)
+                writer->writeUtf8Caps(2, varStr);
+            else
+                writer->writeUtf8String(2, varStr);
         else
             writer->writeString(2, "");
     } //end post r12 UCS vars
@@ -1216,7 +1197,10 @@ void DRW_Header::write(const std::unique_ptr<dxfWriter>& writer, DRW::Version ve
     if (ver > DRW::AC1009) { //begin post r12 PUCS vars
         writer->writeString(9, "$PUCSORTHOREF");
         if (getStr("$PUCSORTHOREF", &varStr))
-            writer->writeUtf8String(2, varStr);
+            if (ver == DRW::AC1009)
+                writer->writeUtf8Caps(2, varStr);
+            else
+                writer->writeUtf8String(2, varStr);
         else
             writer->writeString(2, "");
         writer->writeString(9, "$PUCSORTHOVIEW");
@@ -1479,7 +1463,10 @@ void DRW_Header::write(const std::unique_ptr<dxfWriter>& writer, DRW::Version ve
             writer->writeInt16(70, 3020);
         writer->writeString(9, "$CMLSTYLE");
         if (getStr("$CMLSTYLE", &varStr))
-            writer->writeUtf8String(2, varStr);
+            if (ver == DRW::AC1009)
+                writer->writeUtf8Caps(2, varStr);
+            else
+                writer->writeUtf8String(2, varStr);
         else
             writer->writeString(2, "Standard");
         writer->writeString(9, "$CMLJUST");
@@ -1530,12 +1517,18 @@ void DRW_Header::write(const std::unique_ptr<dxfWriter>& writer, DRW::Version ve
         }
         writer->writeString(9, "$HYPERLINKBASE");
         if (getStr("$HYPERLINKBASE", &varStr))
-            writer->writeUtf8String(1, varStr);
+            if (ver == DRW::AC1009)
+                writer->writeUtf8Caps(1, varStr);
+            else
+                writer->writeUtf8String(1, varStr);
         else
             writer->writeString(1, "");
         writer->writeString(9, "$STYLESHEET");
         if (getStr("$STYLESHEET", &varStr))
-            writer->writeUtf8String(1, varStr);
+            if (ver == DRW::AC1009)
+                writer->writeUtf8Caps(1, varStr);
+            else
+                writer->writeUtf8String(1, varStr);
         else
             writer->writeString(1, "");
         writer->writeString(9, "$XEDIT"); //RLZ bool flag, verify in bin version
@@ -2120,6 +2113,7 @@ bool DRW_Header::parseDwgImpl(DRW::Version version, dwgBuffer *buf,
     handSeed = HANDSEED.ref;
     dwgHandle CLAYER = hBbuf->getHandle();
     DRW_DBG("\nCLAYER: "); DRW_DBGHL(CLAYER.code, CLAYER.size, CLAYER.ref);
+    clayerHandle = CLAYER.ref;
     dwgHandle TEXTSTYLE = hBbuf->getHandle();
     DRW_DBG("\nTEXTSTYLE: "); DRW_DBGHL(TEXTSTYLE.code, TEXTSTYLE.size, TEXTSTYLE.ref);
     dwgHandle CELTYPE = hBbuf->getHandle();
@@ -2695,12 +2689,10 @@ namespace {
         }
         return UTF8STRING(it->second->c_str());
     }
-    /// Build a hard-pointer handle (code 4) referring to `ref`.  Returns
-    /// the null handle when ref==0, which matches what parseDwg sees in
-    /// an empty document.
+    /// Build an absolute hard-pointer handle (code 5), including null refs.
     dwgHandle makeHardPtr(std::uint32_t ref) {
         dwgHandle h;
-        h.code = (ref == 0) ? 0 : 4;
+        h.code = 5;
         h.ref  = ref;
         h.size = 0;
         if (ref != 0) {
@@ -2709,11 +2701,10 @@ namespace {
         }
         return h;
     }
-    /// Build a soft-owner handle (code 3) — used for the XDic-style
-    /// owner references in the HEADER's control-handle block.
-    dwgHandle makeSoftOwner(std::uint32_t ref) {
+    /// Build a hard-owner handle (code 3) for the HEADER's root records.
+    dwgHandle makeHardOwner(std::uint32_t ref) {
         dwgHandle h;
-        h.code = (ref == 0) ? 0 : 3;
+        h.code = 3;
         h.ref  = ref;
         h.size = 0;
         if (ref != 0) {
@@ -2918,16 +2909,17 @@ bool DRW_Header::encodeDwg(DRW::Version version, dwgBufferW *buf, dwgBufferW *hB
     // Keep a fixed-width payload so the writer can patch HANDSEED after every
     // object has received a handle, without shifting later section offsets.
     m_dwgHandseedBitOffset = buf->bitCount() - encodeStartBit + 8;
-    buf->putFixedHandle(4, static_cast<std::uint8_t>(sizeof(handSeed)), handSeed);
+    buf->putFixedHandle(0, static_cast<std::uint8_t>(sizeof(handSeed)), handSeed);
     // The following 5 handles emit to the HANDLE stream.  For R2000 the
     // handle stream is inline (buf == hBbuf in our usage).
-    hBbuf->putHandle(makeHardPtr(0));  // CLAYER
-    hBbuf->putHandle(makeHardPtr(0));  // TEXTSTYLE
-    hBbuf->putHandle(makeHardPtr(0));  // CELTYPE
+    hBbuf->putHandle(makeHardPtr(clayerHandle != 0 ? clayerHandle
+                                                   : DRW::DwgLayer0Handle));  // CLAYER
+    hBbuf->putHandle(makeHardPtr(DRW::DwgStandardTextStyleHandle));  // TEXTSTYLE
+    hBbuf->putHandle(makeHardPtr(DRW::DwgLtypeByLayerHandle));  // CELTYPE
     if (version > DRW::AC1018) {       // 2007+: CMATERIAL (parseDwg:1960-1963)
         hBbuf->putHandle(makeHardPtr(0));
     }
-    hBbuf->putHandle(makeHardPtr(0));  // DIMSTYLE
+    hBbuf->putHandle(makeHardPtr(DRW::DwgStandardDimstyleHandle));  // DIMSTYLE
     hBbuf->putHandle(makeHardPtr(0));  // CMLSTYLE
 
     // -------- Paper-space view block (parseDwg:1965-1989) -------------------
@@ -3056,7 +3048,7 @@ bool DRW_Header::encodeDwg(DRW::Version version, dwgBufferW *buf, dwgBufferW *hB
     }
 
     // -------- DIM handles (R2000+: 5 handles) (parseDwg:2139-2148) ----------
-    hBbuf->putHandle(makeHardPtr(0));  // DIMTXSTY
+    hBbuf->putHandle(makeHardPtr(DRW::DwgStandardTextStyleHandle));  // DIMTXSTY
     hBbuf->putHandle(makeHardPtr(0));  // DIMLDRBLK
     hBbuf->putHandle(makeHardPtr(0));  // DIMBLK
     hBbuf->putHandle(makeHardPtr(0));  // DIMBLK1
@@ -3073,21 +3065,21 @@ bool DRW_Header::encodeDwg(DRW::Version version, dwgBufferW *buf, dwgBufferW *hB
 
     // -------- Control-handle block (parseDwg:2162-2199, 12 or 13 handles) ---------
     // vpEntHeaderCtrl is R2000 and earlier only (parseDwg skips it for AC1018+).
-    hBbuf->putHandle(makeHardPtr(blockCtrl));           // BLOCK_CONTROL  (0x01)
-    hBbuf->putHandle(makeHardPtr(layerCtrl));           // LAYER_CONTROL  (0x02)
-    hBbuf->putHandle(makeHardPtr(styleCtrl));           // STYLE_CONTROL  (0x03)
-    hBbuf->putHandle(makeHardPtr(linetypeCtrl));        // LTYPE_CONTROL  (0x05)
-    hBbuf->putHandle(makeHardPtr(viewCtrl));            // VIEW_CONTROL   (0x06)
-    hBbuf->putHandle(makeHardPtr(ucsCtrl));             // UCS_CONTROL    (0x07)
-    hBbuf->putHandle(makeHardPtr(vportCtrl));           // VPORT_CONTROL  (0x08)
-    hBbuf->putHandle(makeHardPtr(appidCtrl));           // APPID_CONTROL  (0x09)
-    hBbuf->putHandle(makeHardPtr(dimstyleCtrl));        // DIMSTYLE_CONTROL (0x0A)
+    hBbuf->putHandle(makeHardOwner(blockCtrl));           // BLOCK_CONTROL  (0x01)
+    hBbuf->putHandle(makeHardOwner(layerCtrl));           // LAYER_CONTROL  (0x02)
+    hBbuf->putHandle(makeHardOwner(styleCtrl));           // STYLE_CONTROL  (0x03)
+    hBbuf->putHandle(makeHardOwner(linetypeCtrl));        // LTYPE_CONTROL  (0x05)
+    hBbuf->putHandle(makeHardOwner(viewCtrl));            // VIEW_CONTROL   (0x06)
+    hBbuf->putHandle(makeHardOwner(ucsCtrl));             // UCS_CONTROL    (0x07)
+    hBbuf->putHandle(makeHardOwner(vportCtrl));           // VPORT_CONTROL  (0x08)
+    hBbuf->putHandle(makeHardOwner(appidCtrl));           // APPID_CONTROL  (0x09)
+    hBbuf->putHandle(makeHardOwner(dimstyleCtrl));        // DIMSTYLE_CONTROL (0x0A)
     if (version < DRW::AC1018) {                        // R2000 and earlier only
-        hBbuf->putHandle(makeHardPtr(vpEntHeaderCtrl)); // VPORT_ENTITY_HEADER_CONTROL (0x0B)
+        hBbuf->putHandle(makeHardOwner(vpEntHeaderCtrl)); // VPORT_ENTITY_HEADER_CONTROL (0x0B)
     }
-    hBbuf->putHandle(makeSoftOwner(0));                 // DICT ACAD_GROUP (Phase 3.5: 0x0D)
-    hBbuf->putHandle(makeSoftOwner(0));                 // DICT ACAD_MLINESTYLE (Phase 3.5: 0x0E)
-    hBbuf->putHandle(makeSoftOwner(0));                 // DICT NAMED OBJS (Phase 3.5: 0x0C)
+    hBbuf->putHandle(makeHardPtr(DRW::DwgAcadGroupDictionaryHandle));
+    hBbuf->putHandle(makeHardPtr(0));                    // DICT ACAD_MLINESTYLE
+    hBbuf->putHandle(makeHardOwner(DRW::DwgNamedObjectsDictionaryHandle));
 
     // -------- Post-control TSTACKALIGN/TSTACKSIZE + 3 NOD-related dict handles
     buf->putBitShort(static_cast<std::uint16_t>(intVar(*this, "TSTACKALIGN", 1)));
@@ -3096,18 +3088,18 @@ bool DRW_Header::encodeDwg(DRW::Version version, dwgBufferW *buf, dwgBufferW *hB
         buf->putCP8Text(strVar(*this, "HYPERLINKBASE"));
         buf->putCP8Text(strVar(*this, "STYLESHEET"));
     }
-    hBbuf->putHandle(makeSoftOwner(0));  // DICT LAYOUTS    (Phase 3.5)
-    hBbuf->putHandle(makeSoftOwner(0));  // DICT PLOTSETTINGS (Phase 3.5)
-    hBbuf->putHandle(makeSoftOwner(0));  // DICT PLOTSTYLES   (Phase 3.5)
+    hBbuf->putHandle(makeHardPtr(0));  // DICT LAYOUTS
+    hBbuf->putHandle(makeHardPtr(0));  // DICT PLOTSETTINGS
+    hBbuf->putHandle(makeHardPtr(0));  // DICT PLOTSTYLES
     if (version > DRW::AC1015) {         // R2004+: 2 extra dict handles (parseDwg:2219-2223)
-        hBbuf->putHandle(makeSoftOwner(0)); // DICT MATERIALS
-        hBbuf->putHandle(makeSoftOwner(0)); // DICT COLORS
+        hBbuf->putHandle(makeHardPtr(0)); // DICT MATERIALS
+        hBbuf->putHandle(makeHardPtr(0)); // DICT COLORS
     }
     if (version > DRW::AC1018) {         // 2007+: DICT VISUALSTYLE (parseDwg:2225-2228)
-        hBbuf->putHandle(makeSoftOwner(0)); // DICT VISUALSTYLE
+        hBbuf->putHandle(makeHardPtr(0)); // DICT VISUALSTYLE
     }
     if (version > DRW::AC1024) {         // 2013+: unknown handle (parseDwg:2229-2232)
-        hBbuf->putHandle(makeSoftOwner(0));
+        hBbuf->putHandle(makeHardPtr(0));
     }
 
     // -------- Flags (BL) + INSUNITS (BS) + CEPSNTYPE (BS) -------------------

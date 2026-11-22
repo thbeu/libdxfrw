@@ -29,11 +29,9 @@
 #include <cassert>
 #include <chrono>
 #include <unordered_set>
-#include "handle_allocator.h"
 #include "intern/drw_textcodec.h"
 #include "intern/dxfparserlimits.h"
 #include "intern/dxfreader.h"
-#include "intern/dxfcode.h"
 #include "intern/dxfwriter.h"
 #include "intern/drw_dbg.h"
 #include "intern/drw_reserve.h"
@@ -46,73 +44,9 @@
 
 namespace {
 
-struct OperationErrorMapping {
-    DRW::OperationPhase phase;
-    DRW::OperationCause cause;
-    const char* code;
-    const char* message;
-};
-
-OperationErrorMapping mapOperationError(DRW::error value) {
-    switch (value) {
-    case DRW::BAD_UNKNOWN:
-        return {DRW::OperationPhase::Argument,
-                DRW::OperationCause::InvalidArgument,
-                "invalid-argument", "an operation argument is invalid"};
-    case DRW::BAD_OPEN:
-        return {DRW::OperationPhase::Open, DRW::OperationCause::OpenFailure,
-                "open-failure", "the input or output path could not be opened"};
-    case DRW::BAD_VERSION:
-        return {DRW::OperationPhase::Validation,
-                DRW::OperationCause::UnsupportedVersion,
-                "unsupported-version", "the requested or detected version is unsupported"};
-    case DRW::BAD_READ_METADATA:
-        return {DRW::OperationPhase::Metadata, DRW::OperationCause::ReadFailure,
-                "read-metadata", "DWG metadata could not be read"};
-    case DRW::BAD_READ_FILE_HEADER:
-        return {DRW::OperationPhase::FileHeader, DRW::OperationCause::ReadFailure,
-                "read-file-header", "the DWG file header could not be read"};
-    case DRW::BAD_READ_HEADER:
-        return {DRW::OperationPhase::Header, DRW::OperationCause::ReadFailure,
-                "read-header", "the drawing header could not be read"};
-    case DRW::BAD_READ_HANDLES:
-        return {DRW::OperationPhase::Handles, DRW::OperationCause::ReadFailure,
-                "read-handles", "the DWG handle map could not be read"};
-    case DRW::BAD_READ_CLASSES:
-        return {DRW::OperationPhase::Classes, DRW::OperationCause::ReadFailure,
-                "read-classes", "the DWG classes section could not be read"};
-    case DRW::BAD_READ_TABLES:
-        return {DRW::OperationPhase::Tables, DRW::OperationCause::ReadFailure,
-                "read-tables", "the drawing tables could not be read"};
-    case DRW::BAD_READ_BLOCKS:
-        return {DRW::OperationPhase::Blocks, DRW::OperationCause::ReadFailure,
-                "read-blocks", "the drawing blocks could not be read"};
-    case DRW::BAD_READ_ENTITIES:
-        return {DRW::OperationPhase::Entities, DRW::OperationCause::ReadFailure,
-                "read-entities", "the drawing entities could not be read"};
-    case DRW::BAD_READ_OBJECTS:
-        return {DRW::OperationPhase::Objects, DRW::OperationCause::ReadFailure,
-                "read-objects", "the drawing objects could not be read"};
-    case DRW::BAD_READ_SECTION:
-        return {DRW::OperationPhase::RawSection, DRW::OperationCause::ReadFailure,
-                "read-section", "a drawing section could not be read"};
-    case DRW::BAD_CODE_PARSED:
-        return {DRW::OperationPhase::Internal, DRW::OperationCause::ReadFailure,
-                "code-parsed", "a group-code parser rejected the input"};
-    case DRW::BAD_NONE:
-        break;
-    }
-    return {DRW::OperationPhase::Internal,
-            DRW::OperationCause::InternalFailure,
-            "internal-failure", "an internal operation failure occurred"};
-}
-
 bool updateRawDxfApplicationDepth(const DRW_Variant& value, int& depth);
-bool isDxfHandleReferenceCode(int code);
 bool validateCapturedRawDxfObject(const DRW_RawDxfObject& object,
-                                  bool binaryOutput,
-                                  DxfClassifierProfile profile =
-                                      DxfClassifierProfile::StandaloneSafe);
+                                  bool binaryOutput);
 
 bool isSupportedDxfWriteVersion(DRW::Version version) {
     switch (version) {
@@ -136,129 +70,6 @@ bool isDxfHexText(const std::string& text) {
     return std::all_of(text.begin(), text.end(), [](char value) {
         return std::isxdigit(static_cast<unsigned char>(value)) != 0;
     });
-}
-
-bool captureAcShExtrusionDxfProjection(
-        const DRW_RawDxfObject& raw,
-        DRW_AcShHistoryObject::ExtrusionDxfProjection& projection) {
-    if (raw.name != "ACSH_EXTRUSION_CLASS")
-        return false;
-
-    DRW_AcShHistoryObject::ExtrusionDxfProjection parsed;
-    std::array<std::size_t, 2> transformCounts{};
-    std::array<std::size_t, 2> optionCounts{};
-    std::array<std::size_t, 6> flagCounts{};
-    std::array<std::size_t, 3> pointCounts{};
-    double point[3] = {};
-    bool inSweepBase = false;
-    std::size_t sweepBaseMarkerCount = 0;
-
-    for (const DRW_Variant& group : raw.groups) {
-        if (group.code() == 100) {
-            if (group.type() != DRW_Variant::STRING || group.c_str() == nullptr)
-                return false;
-            inSweepBase = std::strcmp(group.c_str(), "AcDbShSweepBase") == 0;
-            if (inSweepBase && ++sweepBaseMarkerCount != 1u)
-                return false;
-            continue;
-        }
-        if (!inSweepBase)
-            continue;
-
-        if (group.code() == 46 || group.code() == 47) {
-            const std::size_t transformIndex =
-                group.code() == 46 ? 0u : 1u;
-            if (group.type() != DRW_Variant::DOUBLE
-                || transformCounts[transformIndex] >= 16u
-                || !std::isfinite(group.d_val())) {
-                return false;
-            }
-            auto& transform = transformIndex == 0u
-                ? parsed.m_sweepEntityTransform
-                : parsed.m_pathEntityTransform;
-            transform[transformCounts[transformIndex]++] = group.d_val();
-            continue;
-        }
-
-        if (group.code() == 70 || group.code() == 71) {
-            const std::size_t optionIndex = group.code() == 70 ? 0u : 1u;
-            // DXF group codes 60-79 are int16; do not apply the DWG RC width.
-            if (group.type() != DRW_Variant::INTEGER
-                || optionCounts[optionIndex] != 0u
-                || group.i_val() < std::numeric_limits<std::int16_t>::min()
-                || group.i_val() > std::numeric_limits<std::int16_t>::max()
-                || (group.code() == 70
-                    && (group.i_val() < 0 || group.i_val() > 3))) {
-                return false;
-            }
-            (optionIndex == 0u ? parsed.m_alignOption : parsed.m_miterOption) =
-                group.i_val();
-            ++optionCounts[optionIndex];
-            continue;
-        }
-
-        std::size_t flagIndex = flagCounts.size();
-        switch (group.code()) {
-        case 290: flagIndex = 0u; break;
-        case 292: flagIndex = 1u; break;
-        case 293: flagIndex = 2u; break;
-        case 294: flagIndex = 3u; break;
-        case 295: flagIndex = 4u; break;
-        case 296: flagIndex = 5u; break;
-        default: break;
-        }
-        if (flagIndex != flagCounts.size()) {
-            if (group.type() != DRW_Variant::INTEGER
-                || flagCounts[flagIndex] != 0u
-                || (group.i_val() != 0 && group.i_val() != 1)) {
-                return false;
-            }
-            const bool value = group.i_val() != 0;
-            switch (flagIndex) {
-            case 0: parsed.m_isSolid = value; break;
-            case 1: parsed.m_hasAlignStart = value; break;
-            case 2: parsed.m_bank = value; break;
-            case 3: parsed.m_basePointSet = value; break;
-            case 4: parsed.m_sweepEntityTransformComputed = value; break;
-            case 5: parsed.m_pathEntityTransformComputed = value; break;
-            default: return false;
-            }
-            ++flagCounts[flagIndex];
-            continue;
-        }
-
-        std::size_t pointIndex = pointCounts.size();
-        switch (group.code()) {
-        case 11: pointIndex = 0u; break;
-        case 21: pointIndex = 1u; break;
-        case 31: pointIndex = 2u; break;
-        default: break;
-        }
-        if (pointIndex != pointCounts.size()) {
-            if (group.type() != DRW_Variant::DOUBLE
-                || pointCounts[pointIndex] != 0u
-                || !std::isfinite(group.d_val())) {
-                return false;
-            }
-            point[pointIndex] = group.d_val();
-            ++pointCounts[pointIndex];
-        }
-    }
-
-    if (sweepBaseMarkerCount != 1u
-        || transformCounts[0] != 16u || transformCounts[1] != 16u
-        || optionCounts[0] != 1u || optionCounts[1] != 1u
-        || std::any_of(flagCounts.begin(), flagCounts.end(),
-                       [](std::size_t count) { return count != 1u; })
-        || std::any_of(pointCounts.begin(), pointCounts.end(),
-                       [](std::size_t count) { return count != 1u; })) {
-        return false;
-    }
-
-    parsed.m_point = DRW_Coord(point[0], point[1], point[2]);
-    parsed.m_transformAndOptionFieldsComplete = true;
-    projection = parsed;
-    return true;
 }
 
 bool isValidDxfEedVariant(const DRW_Variant *value) {
@@ -311,6 +122,21 @@ bool isValidDxfEedVariant(const DRW_Variant *value) {
     }
 }
 
+std::string dxfCaretEncodedControls(const std::string& text) {
+    std::string encoded;
+    encoded.reserve(text.size());
+    for (const char ch : text) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (byte < 0x20) {
+            encoded.push_back('^');
+            encoded.push_back(static_cast<char>(byte + 0x40));
+        } else {
+            encoded.push_back(ch);
+        }
+    }
+    return encoded;
+}
+
 bool isSafeDxfRecordText(const std::string& text) {
     return text.find('\0') == std::string::npos
         && text.find('\r') == std::string::npos
@@ -320,59 +146,6 @@ bool isSafeDxfRecordText(const std::string& text) {
 bool isFiniteDxfCoord(const DRW_Coord& point) {
     return std::isfinite(point.x) && std::isfinite(point.y)
         && std::isfinite(point.z);
-}
-
-bool isValidDxfExtrusionDirection(const DRW_Coord& direction) {
-    if (!isFiniteDxfCoord(direction))
-        return false;
-    const double magnitude = std::hypot(
-        std::hypot(direction.x, direction.y), direction.z);
-    return std::isfinite(magnitude) && magnitude > 0.0;
-}
-
-bool isValidDxfCircleGeometry(const DRW_Circle& circle) {
-    return isFiniteDxfCoord(circle.basePoint)
-        && std::isfinite(circle.thickness)
-        && std::isfinite(circle.radious) && circle.radious > 0.0
-        && isValidDxfExtrusionDirection(circle.extPoint);
-}
-
-bool isValidDxfArcGeometry(const DRW_Arc& arc) {
-    return isValidDxfCircleGeometry(arc)
-        && std::isfinite(arc.staangle)
-        && std::isfinite(arc.endangle);
-}
-
-bool isValidDxfEllipseGeometry(const DRW_Ellipse& ellipse) {
-    if (!isFiniteDxfCoord(ellipse.basePoint)
-        || !isFiniteDxfCoord(ellipse.secPoint)
-        || !std::isfinite(ellipse.ratio) || ellipse.ratio <= 0.0
-        || !std::isfinite(ellipse.staparam)
-        || !std::isfinite(ellipse.endparam)
-        || !isValidDxfExtrusionDirection(ellipse.extPoint))
-        return false;
-
-    const double majorLength = std::hypot(
-        std::hypot(ellipse.secPoint.x, ellipse.secPoint.y),
-        ellipse.secPoint.z);
-    const double normalLength = std::hypot(
-        std::hypot(ellipse.extPoint.x, ellipse.extPoint.y),
-        ellipse.extPoint.z);
-    if (!std::isfinite(majorLength) || majorLength == 0.0
-        || !std::isfinite(normalLength) || normalLength == 0.0)
-        return false;
-
-    const double alignment =
-        (ellipse.secPoint.x / majorLength)
-            * (ellipse.extPoint.x / normalLength)
-        + (ellipse.secPoint.y / majorLength)
-            * (ellipse.extPoint.y / normalLength)
-        + (ellipse.secPoint.z / majorLength)
-            * (ellipse.extPoint.z / normalLength);
-    // ObjectARX defines the major axis as perpendicular to the ellipse normal
-    // within 1e-6. Normalize both vectors first so scaled DXF normals do not
-    // change the geometric check.
-    return std::isfinite(alignment) && std::abs(alignment) <= 1.0e-6;
 }
 
 bool isValidDxfLineWeight(DRW_LW_Conv::lineWidth value) {
@@ -449,15 +222,18 @@ bool isValidDxfEntityFields(const DRW_Entity& entity) {
             return false;
     }
     if (const auto *circle = dynamic_cast<const DRW_Circle*>(&entity)) {
-        if (!isValidDxfCircleGeometry(*circle))
+        if (!std::isfinite(circle->radious))
             return false;
     }
     if (const auto *arc = dynamic_cast<const DRW_Arc*>(&entity)) {
-        if (!isValidDxfArcGeometry(*arc))
+        if (!std::isfinite(arc->staangle)
+            || !std::isfinite(arc->endangle))
             return false;
     }
     if (const auto *ellipse = dynamic_cast<const DRW_Ellipse*>(&entity)) {
-        if (!isValidDxfEllipseGeometry(*ellipse))
+        if (!std::isfinite(ellipse->ratio)
+            || !std::isfinite(ellipse->staparam)
+            || !std::isfinite(ellipse->endparam))
             return false;
     }
     if (const auto *text = dynamic_cast<const DRW_Text*>(&entity)) {
@@ -466,22 +242,6 @@ bool isValidDxfEntityFields(const DRW_Entity& entity) {
             || !std::isfinite(text->oblique)
             || !isSafeDxfRecordText(text->text)
             || !isSafeDxfRecordText(text->style))
-            return false;
-    }
-    // MTEXT's own fields. m_backgroundColorName reaches writeUtf8String, which
-    // refuses a string carrying a control character -- and that refusal is a
-    // sticky write error that drops the whole record while fileExport still
-    // reports success. Every other string this entity writes (layer, lineType,
-    // colorName, text, style) is screened here instead; this one has to be too.
-    if (const auto *mtext = dynamic_cast<const DRW_MText*>(&entity)) {
-        if (!isSafeDxfRecordText(mtext->m_backgroundColorName)
-            || !std::isfinite(mtext->m_backgroundScale)
-            || !std::isfinite(mtext->m_definedHeight)
-            || !std::isfinite(mtext->interlin)
-            || mtext->m_backgroundColorTrue < -1
-            || mtext->m_backgroundColorTrue > 0xFFFFFF
-            || mtext->m_backgroundColor < -255
-            || mtext->m_backgroundColor > DRW::ColorByLayer)
             return false;
     }
     if (const auto *insert = dynamic_cast<const DRW_Insert*>(&entity)) {
@@ -551,10 +311,6 @@ struct DxfDimstyleVariableSpec {
     DRW_Variant::TYPE type;
     DRW::Version minimumVersion;
 };
-
-bool dxfDimstyleVariableIsBoolean(int code) {
-    return code == 290 || code == 295;
-}
 
 // DIMSTYLE's dynamic map is an override mechanism, not an arbitrary DXF
 // record. Keep the type and version contract in one table so a malformed
@@ -683,8 +439,7 @@ bool dxfKeywordEquals(const std::string& value, const char* keyword) {
 }
 
 bool dxfTableEntryComplete(const DRW_TableEntry& entry,
-                           DRW::Version sourceVersion,
-                           bool nameOptional = false) {
+                           DRW::Version sourceVersion, bool nameOptional = false) {
     if (entry.name.empty() && !nameOptional)
         return false;
     return sourceVersion == DRW::UNKNOWNV || sourceVersion <= DRW::AC1009
@@ -697,18 +452,6 @@ std::string dxfSymbolNameKey(std::string value) {
                        return static_cast<char>(std::toupper(ch));
                    });
     return value;
-}
-
-bool isDxfFixedOutputHandle(std::uint32_t handle) {
-    switch (handle) {
-    case 0x1u: case 0x2u: case 0x3u: case 0x5u: case 0x6u: case 0x7u:
-    case 0x8u: case 0x9u: case 0xAu: case 0xCu: case 0xDu: case 0x10u:
-    case 0x12u: case 0x14u: case 0x15u: case 0x16u: case 0x1Cu:
-    case 0x1Du: case 0x1Eu: case 0x1Fu: case 0x20u: case 0x21u:
-        return true;
-    default:
-        return false;
-    }
 }
 
 bool isSafeDxfClassMetadata(const DRW_Class& cls) {
@@ -922,12 +665,8 @@ bool canWriteDxfFieldList(const DRW_FieldList& list) {
 }
 
 void writeDxfSplineBody(dxfWriter *writer, DRW_Spline *ent) {
-    // DXF omits the normal for nonplanar splines; the conventional planar
-    // default is (0,0,1), which is also omitted.
-    if ((ent->normalVec.x != 0.0 || ent->normalVec.y != 0.0
-         || ent->normalVec.z != 0.0)
-        && (ent->normalVec.x != 0.0 || ent->normalVec.y != 0.0
-            || ent->normalVec.z != 1.0)) {
+    // Normal vector is optional; omit when it is the default (0,0,1).
+    if (ent->normalVec.x != 0.0 || ent->normalVec.y != 0.0 || ent->normalVec.z != 1.0) {
         writer->writeDouble(210, ent->normalVec.x);
         writer->writeDouble(220, ent->normalVec.y);
         writer->writeDouble(230, ent->normalVec.z);
@@ -1026,214 +765,6 @@ bool isTextAcisPayload(const std::vector<std::uint8_t>& data) {
     });
 }
 
-bool hasDxfTextPayloadChunks(const std::vector<std::uint8_t>& data,
-                             const std::vector<DRW_ModelerPayloadChunk>& chunks) {
-    if (!isTextAcisPayload(data))
-        return false;
-    if (chunks.empty())
-        return true;
-
-    std::size_t expectedOffset = 0;
-    for (const DRW_ModelerPayloadChunk& chunk : chunks) {
-        if (chunk.m_groupCode == 1 && expectedOffset != 0) {
-            if (expectedOffset >= data.size() || data[expectedOffset] != '\n')
-                return false;
-            ++expectedOffset;
-        }
-        if ((chunk.m_groupCode != 1 && chunk.m_groupCode != 3)
-            || chunk.m_offset != expectedOffset
-            || chunk.m_offset > data.size()
-            || chunk.m_length > data.size() - chunk.m_offset)
-            return false;
-        expectedOffset += chunk.m_length;
-    }
-    if (expectedOffset < data.size() && data[expectedOffset] == '\n')
-        ++expectedOffset;
-    return expectedOffset == data.size();
-}
-
-bool hasQualifiedAc1015SatV1Payload(const DRW_ModelerGeometry& entity) {
-    const bool hasOnlyRetainedDwgFrame = entity.m_rawBytes.empty()
-        || (entity.m_dxfPayloadChunks.empty()
-            && entity.m_rawBytes.size() == entity.m_objectSize);
-    if (entity.m_dwgSourceVersion != DRW::AC1015
-        || entity.m_modelerVersion != 1 || entity.m_isEmpty
-        || !entity.m_hasModelerData
-        || entity.m_objectSize == 0 || entity.m_dwgAcisPayload.empty()
-        || entity.m_dwgAcisPayload.size() > DRW::kMaxDxfBinaryPayloadBytes
-        || entity.m_payloadRanges.empty() || !hasOnlyRetainedDwgFrame
-        || entity.hasDataStorageBinaryData() || entity.hasDataStorageRecord
-        || !entity.dataStorageData.empty())
-        return false;
-
-    std::size_t declaredTotal = 0;
-    for (const DRW_ModelerPayloadRange& range : entity.m_payloadRanges) {
-        if (range.m_kind != DRW_ModelerPayloadRange::Kind::Sat
-            || range.m_section != DRW_ModelerPayloadRange::Section::Body
-            || range.m_consistency !=
-                DRW_ModelerPayloadRange::Consistency::Exact
-            || range.m_confidence !=
-                DRW_ModelerPayloadRange::Confidence::DeclaredSize
-            || range.m_length == 0
-            || range.m_declaredByteSize != range.m_length
-            || range.m_length > entity.m_dwgAcisPayload.size() - declaredTotal)
-            return false;
-        declaredTotal += range.m_length;
-    }
-    return declaredTotal == entity.m_dwgAcisPayload.size();
-}
-
-bool hasSabBinaryFileSignature(const std::vector<std::uint8_t>& payload) {
-    static constexpr char signature[] = "ACIS BinaryFile";
-    return payload.size() >= sizeof(signature) - 1u
-        && std::equal(std::begin(signature), std::end(signature) - 1,
-                      payload.begin(), [](char expected, std::uint8_t actual) {
-                          return static_cast<std::uint8_t>(expected) == actual;
-                      });
-}
-
-bool hasQualifiedAc1027AcdsRecord(
-    const DRW_ModelerGeometry& entity,
-    const std::vector<DRW_RawDxfSection>& sections) {
-    if ((entity.eType != DRW::E3DSOLID && entity.eType != DRW::REGION)
-        || entity.m_dwgSourceVersion != DRW::AC1027
-        || entity.m_modelerVersion != 2 || entity.m_isEmpty
-        || !entity.m_hasModelerData || !entity.hasDataStorageBinaryData()
-        || !entity.hasDataStorageRecord || entity.dataStorageData.empty()
-        || entity.dataStorageData.size() > DRW_DataStorageConst::PAYLOAD_BLOB_SECTION_CAP
-        || !hasSabBinaryFileSignature(entity.dataStorageData)
-        || entity.dataStorageHandle != entity.handle
-        || entity.dataStorageHandleKey.empty()
-        || !entity.m_dwgAcisPayload.empty()
-        || !entity.m_payloadRanges.empty()) {
-        return false;
-    }
-
-    const DRW_RawDxfSection* acdsSection = nullptr;
-    for (const DRW_RawDxfSection& section : sections) {
-        if (!dxfKeywordEquals(section.m_name, "ACDSDATA"))
-            continue;
-        if (acdsSection != nullptr || section.m_version != DRW::AC1027)
-            return false;
-        acdsSection = &section;
-    }
-    if (acdsSection == nullptr)
-        return false;
-
-    bool matchedEntityRecord = false;
-    std::unordered_set<std::string> asmOwnerKeys;
-    const std::vector<DRW_Variant>& groups = acdsSection->m_groups;
-    for (std::size_t start = 0; start < groups.size();) {
-        const DRW_Variant& startGroup = groups[start];
-        if (startGroup.code() != 0 || startGroup.type() != DRW_Variant::STRING
-            || startGroup.c_str() == nullptr) {
-            ++start;
-            continue;
-        }
-        std::size_t end = start + 1u;
-        while (end < groups.size() && groups[end].code() != 0)
-            ++end;
-        if (!dxfKeywordEquals(startGroup.c_str(), "ACDSRECORD")) {
-            start = end;
-            continue;
-        }
-
-        bool inId = false;
-        bool hasAsmData = false;
-        std::size_t asmDataLabelCount = 0;
-        bool hasSchemaIndex = false;
-        std::uint32_t schemaIndex = 0;
-        std::size_t ownerCount = 0;
-        std::string owner;
-        bool hasLength = false;
-        std::uint64_t declaredLength = 0;
-        std::vector<std::uint8_t> payload;
-        for (std::size_t index = start + 1u; index < end; ++index) {
-            const DRW_Variant& group = groups[index];
-            if (!hasSchemaIndex && group.code() == 90) {
-                if (group.type() != DRW_Variant::INTEGER
-                    || group.i_val() < 0) {
-                    return false;
-                }
-                schemaIndex = static_cast<std::uint32_t>(group.i_val());
-                hasSchemaIndex = true;
-            } else if (group.code() == 2) {
-                if (group.type() != DRW_Variant::STRING
-                    || group.c_str() == nullptr) {
-                    inId = false;
-                    continue;
-                }
-                inId = dxfKeywordEquals(group.c_str(), "AcDbDs::ID");
-                if (dxfKeywordEquals(group.c_str(), "ASM_Data")) {
-                    hasAsmData = true;
-                    ++asmDataLabelCount;
-                }
-            } else if (inId && group.code() == 320) {
-                ++ownerCount;
-                if (group.type() == DRW_Variant::STRING
-                    && group.c_str() != nullptr)
-                    owner = group.c_str();
-            } else if (hasAsmData && group.code() == 94) {
-                if (hasLength || group.type() != DRW_Variant::INTEGER
-                    || group.i_val() < 0)
-                    return false;
-                declaredLength = static_cast<std::uint64_t>(group.i_val());
-                hasLength = true;
-            } else if (hasAsmData && group.code() == 310) {
-                if (group.type() != DRW_Variant::STRING
-                    || group.c_str() == nullptr)
-                    return false;
-                const std::string hex = group.c_str();
-                if ((hex.size() & 1u) != 0u)
-                    return false;
-                for (std::size_t offset = 0; offset < hex.size(); offset += 2u) {
-                    const auto digit = [](unsigned char value) -> int {
-                        if (value >= '0' && value <= '9')
-                            return value - '0';
-                        if (value >= 'A' && value <= 'F')
-                            return value - 'A' + 10;
-                        if (value >= 'a' && value <= 'f')
-                            return value - 'a' + 10;
-                        return -1;
-                    };
-                    const int high = digit(
-                        static_cast<unsigned char>(hex[offset]));
-                    const int low = digit(
-                        static_cast<unsigned char>(hex[offset + 1u]));
-                    if (high < 0 || low < 0
-                        || payload.size()
-                               >= DRW_DataStorageConst::PAYLOAD_BLOB_SECTION_CAP)
-                        return false;
-                    payload.push_back(static_cast<std::uint8_t>(
-                        (static_cast<unsigned int>(high) << 4u)
-                        | static_cast<unsigned int>(low)));
-                }
-            }
-        }
-        if (hasAsmData) {
-            if (asmDataLabelCount != 1u || !hasSchemaIndex
-                || schemaIndex != 1u || ownerCount != 1u
-                || owner.empty() || !asmOwnerKeys.insert(owner).second
-                || !hasLength
-                || declaredLength != payload.size()
-                || declaredLength > DRW_DataStorageConst::PAYLOAD_BLOB_SECTION_CAP
-                || payload.empty() || !hasSabBinaryFileSignature(payload)) {
-                return false;
-            }
-            if (owner == entity.dataStorageHandleKey) {
-                if (matchedEntityRecord
-                    || declaredLength != entity.dataStorageData.size()
-                    || payload != entity.dataStorageData) {
-                    return false;
-                }
-                matchedEntityRecord = true;
-            }
-        }
-        start = end;
-    }
-    return matchedEntityRecord;
-}
-
 void writeDxfTextChunks(dxfWriter *writer, const std::vector<std::uint8_t>& data) {
     const std::string text(data.begin(), data.end());
     constexpr std::size_t kChunkSize = 255;
@@ -1241,91 +772,6 @@ void writeDxfTextChunks(dxfWriter *writer, const std::vector<std::uint8_t>& data
         const std::size_t n = std::min(kChunkSize, text.size() - off);
         writer->writeString(off == 0 ? 1 : 3, text.substr(off, n));
     }
-}
-
-bool writeDxfSatTextValue(dxfWriter *writer, int groupCode,
-                          const std::uint8_t *data, std::size_t size,
-                          bool encryptSatV1 = false) {
-    if (writer == nullptr || (groupCode != 1 && groupCode != 3)
-        || (data == nullptr && size != 0))
-        return false;
-    constexpr std::size_t kChunkSize = 255;
-    std::string chunk;
-    chunk.reserve(kChunkSize);
-    int nextGroupCode = groupCode;
-    const auto flush = [&]() {
-        if (chunk.empty())
-            return true;
-        const bool written = writer->writeString(nextGroupCode, chunk);
-        nextGroupCode = 3;
-        chunk.clear();
-        return written;
-    };
-    for (std::size_t i = 0; i < size; ++i) {
-        std::uint8_t value = data[i];
-        if (value == '\r' || value == '\n' || value == '\0'
-            || value > 0x7Eu)
-            return false;
-        // ODA §20.4.41's SAT v1 transform is involutive. DWG parsing keeps
-        // decoded SAT; the DXF text carrier requires the encoded byte again.
-        if (encryptSatV1 && value > 0x20u)
-            value = static_cast<std::uint8_t>(0x9Fu - value);
-        if (value == '^') {
-            if (chunk.size() + 2u > kChunkSize && !flush())
-                return false;
-            chunk += "^ ";
-        } else {
-            if (chunk.size() + 1u > kChunkSize && !flush())
-                return false;
-            chunk.push_back(static_cast<char>(value));
-        }
-    }
-    return flush();
-}
-
-bool writeDxfSatV1Text(dxfWriter *writer,
-                       const std::vector<std::uint8_t>& data) {
-    if (data.empty())
-        return false;
-    std::size_t lineStart = 0;
-    bool wroteLine = false;
-    while (lineStart < data.size()) {
-        std::size_t lineEnd = lineStart;
-        while (lineEnd < data.size() && data[lineEnd] != '\n')
-            ++lineEnd;
-        std::size_t contentEnd = lineEnd;
-        if (contentEnd > lineStart && data[contentEnd - 1] == '\r')
-            --contentEnd;
-        if (contentEnd > lineStart) {
-            if (!writeDxfSatTextValue(writer, 1, data.data() + lineStart,
-                                      contentEnd - lineStart, true))
-                return false;
-            wroteLine = true;
-        }
-        if (lineEnd == data.size())
-            break;
-        lineStart = lineEnd + 1;
-    }
-    return wroteLine;
-}
-
-bool writeDxfSatTextPayloadChunks(
-    dxfWriter *writer, const std::vector<std::uint8_t>& data,
-    const std::vector<DRW_ModelerPayloadChunk>& chunks) {
-    if (!hasDxfTextPayloadChunks(data, chunks))
-        return false;
-    if (chunks.empty()) {
-        writeDxfTextChunks(writer, data);
-        return !writer->hasWriteError();
-    }
-    for (const DRW_ModelerPayloadChunk& chunk : chunks) {
-        const std::uint8_t *chunkData = chunk.m_length == 0
-            ? nullptr : data.data() + chunk.m_offset;
-        if (!writeDxfSatTextValue(writer, chunk.m_groupCode,
-                                  chunkData, chunk.m_length))
-            return false;
-    }
-    return true;
 }
 
 void writeDxfBinaryChunks(dxfWriter *writer, const std::vector<std::uint8_t>& data) {
@@ -1612,14 +1058,6 @@ private:
                 m_owner.m_writingContext.ambiguousSourceHandles.erase(
                     mutation.handle);
                 break;
-            case DxfWriteMutationKind::WrittenSourceEntityHandleInsert:
-                m_owner.m_writingContext.writtenSourceEntityHandles.erase(
-                    mutation.handle);
-                break;
-            case DxfWriteMutationKind::ModelerSourceHandleInsert:
-                m_owner.m_writingContext.modelerSourceHandleToMintedMap.erase(
-                    mutation.handle);
-                break;
             case DxfWriteMutationKind::ImageReactorInsert:
                 if (mutation.imageDef != nullptr)
                     mutation.imageDef->reactors.erase(mutation.key);
@@ -1721,10 +1159,9 @@ private:
     secObjects
 };*/
 
-dxfRW::dxfRW(const char* name)
-    : m_handleAllocator(std::make_unique<HandleAllocator>()) {
+dxfRW::dxfRW(const char* name){
     DRW_DBGSL(DRW_dbg::Level::None);
-    fileName = name == nullptr ? std::string{} : std::string{name};
+    fileName = name;
 }
 
 
@@ -1733,21 +1170,6 @@ dxfRW::~dxfRW(){
         delete *it;
 
     imageDef.clear();
-}
-
-bool dxfRW::reserveHandle(std::uint32_t h) {
-    try {
-        m_handleAllocator->reserve(h);
-        return true;
-    } catch (...) {
-        m_handleReservationFailed = true;
-        ++m_reservationFailureGeneration;
-        return false;
-    }
-}
-
-std::uint32_t dxfRW::highWaterHandle() const {
-    return m_handleAllocator->current();
 }
 
 void dxfRW::setDebug(DRW::DebugLevel lvl){
@@ -1760,22 +1182,10 @@ void dxfRW::setDebug(DRW::DebugLevel lvl){
     }
 }
 
-void dxfRW::setDxfCompatibilityProfile(
-    DxfCompatibilityProfile profile) noexcept {
-    m_useTargetLegacyClassifier =
-        profile == DxfCompatibilityProfile::LibreCadMasterLegacy;
-}
-
-dxfRW::DxfCompatibilityProfile dxfRW::dxfCompatibilityProfile() const noexcept {
-    return m_useTargetLegacyClassifier
-        ? DxfCompatibilityProfile::LibreCadMasterLegacy
-        : DxfCompatibilityProfile::StandaloneSafe;
-}
-
 bool dxfRW::read(DRW_Interface *interface_, bool ext){
-    beginOperationDiagnostic(DRW::OperationKind::Read);
     drw_assert(fileName.empty() == false);
     version = DRW::UNKNOWNV;
+    m_sourceVersion = DRW::UNKNOWNV;
     error = DRW::BAD_NONE;
     nextentity.clear();
     m_hasPendingEntityBoundary = false;
@@ -1788,12 +1198,8 @@ bool dxfRW::read(DRW_Interface *interface_, bool ext){
     if (nullptr == interface_) {
         return setError(DRW::BAD_UNKNOWN);
     }
-    // A dxfRW instance is reusable.  Do not carry header variables/comments
-    // from a previous document into this read session.
-    header = DRW_Header{};
     DRW_DBG("dxfRW::read 1def\n");
-    // Public filenames are UTF-8, not the Windows process code page.
-    filestr.open (std::filesystem::u8path(fileName), std::ios_base::in | std::ios::binary);
+    filestr.open (fileName.c_str(), std::ios_base::in | std::ios::binary);
     if (!filestr.is_open()
         || !filestr.good()) {
         return setError(DRW::BAD_OPEN);
@@ -1813,7 +1219,7 @@ bool dxfRW::read(DRW_Interface *interface_, bool ext){
     // length to avoid strcmp reading past the buffer when the sentinel
     // bytes don't include an embedded NUL.
     if (std::memcmp(line, line2, 22) == 0) {
-        filestr.open (std::filesystem::u8path(fileName), std::ios_base::in | std::ios::binary);
+        filestr.open (fileName.c_str(), std::ios_base::in | std::ios::binary);
         if (!filestr.is_open() || !filestr.good())
             return setError(DRW::BAD_OPEN);
         binFile = true;
@@ -1829,43 +1235,31 @@ bool dxfRW::read(DRW_Interface *interface_, bool ext){
             reader = std::make_unique<dxfReaderBinaryR12>(&filestr);
         else
             reader = std::make_unique<dxfReaderBinary>(&filestr);
-        reader->setRecordBudget(m_dxfReadRecordBudget);
         DRW_DBG("dxfRW::read binary file\n");
     } else {
         binFile = false;
-        filestr.open (std::filesystem::u8path(fileName), std::ios_base::in);
+        filestr.open (fileName.c_str(), std::ios_base::in);
         if (!filestr.is_open() || !filestr.good())
             return setError(DRW::BAD_OPEN);
         reader = std::make_unique<dxfReaderAscii>(&filestr);
-        reader->setRecordBudget(m_dxfReadRecordBudget);
     }
-    reader->setClassifierProfile(
-        m_useTargetLegacyClassifier
-            ? DxfClassifierProfile::LibreCadMasterLegacy
-            : DxfClassifierProfile::StandaloneSafe);
 
+    reader->setDxfTextEncoding(m_dxfTextEncoding);
     bool isOk {processDxf()};
     filestr.close();
     version = (DRW::Version) reader->getVersion();
+    m_sourceVersion = reader->getSourceVersion();
     reader.reset();
     return isOk;
 }
 
 
 bool dxfRW::readAscii(DRW_Interface *interface_, bool ext, std::string& content) {
-    beginOperationDiagnostic(DRW::OperationKind::Read);
     if (nullptr == interface_) {
         return setError(DRW::BAD_UNKNOWN);
     }
-    // readAscii is an explicit ASCII entry point.  A caller may reuse one
-    // dxfRW instance after a binary write/read operation; leaving binFile set
-    // would incorrectly suppress ASCII raw-value/source-spelling capture.
-    binFile = false;
-    // Keep the in-memory entry point consistent with file-backed reads: each
-    // document gets a fresh header rather than inheriting prior variables or
-    // comments from the dxfRW object's previous operation.
-    header = DRW_Header{};
     version = DRW::UNKNOWNV;
+    m_sourceVersion = DRW::UNKNOWNV;
     error = DRW::BAD_NONE;
     nextentity.clear();
     m_hasPendingEntityBoundary = false;
@@ -1877,21 +1271,17 @@ bool dxfRW::readAscii(DRW_Interface *interface_, bool ext, std::string& content)
     iface = interface_;
     std::istringstream strstream(content);
     reader = std::make_unique<dxfReaderAscii>(&strstream);
-    reader->setRecordBudget(m_dxfReadRecordBudget);
-    reader->setClassifierProfile(
-        m_useTargetLegacyClassifier
-            ? DxfClassifierProfile::LibreCadMasterLegacy
-            : DxfClassifierProfile::StandaloneSafe);
+    reader->setDxfTextEncoding(m_dxfTextEncoding);
     bool isOk {processDxf()};
     version = (DRW::Version) reader->getVersion();
+    m_sourceVersion = reader->getSourceVersion();
     reader.reset();
     return isOk;
 }
 
 std::uint32_t dxfRW::getBlockRecordHandleToWrite(const std::string& blockName) const {
     auto it = blockMap.find(dxfSymbolNameKey(blockName));
-    return (it != blockMap.end()) ? it->second
-                                  : static_cast<std::uint32_t>(DRW::NoHandle);
+    return (it != blockMap.end()) ? it->second : DRW::NoHandle;
 }
 
 std::uint32_t dxfRW::preallocateEntityHandle(std::uint32_t sourceHandle) {
@@ -1926,7 +1316,7 @@ std::uint32_t dxfRW::preallocateEntityHandle(std::uint32_t sourceHandle) {
 bool dxfRW::allocateDxfHandle(std::uint32_t& handle) noexcept {
     handle = 0;
     try {
-        handle = m_handleAllocator->next();
+        handle = m_handleAllocator.next();
     } catch (...) {
         m_writeError = true;
         return false;
@@ -2034,7 +1424,8 @@ void dxfRW::resetDxfWriteSession() {
     m_writeError = false;
     m_handleReservationFailed = false;
     error = DRW::BAD_NONE;
-    m_handleAllocator->resetGenerated();
+    m_handleAllocator.resetGenerated();
+    m_handleRemap = m_explicitHandleRemap;
     m_dxfWriteMutations.clear();
     // Image definitions are generated by the preceding callback traversal,
     // not persistent input. A failed attempt leaves them owned here; discard
@@ -2050,29 +1441,40 @@ void dxfRW::resetDxfWriteSession() {
     writingBlock = false;
     currHandle = DRW::NoHandle;
     m_writingContext.sourceHandleToMintedMap.clear();
-    m_writingContext.modelerSourceHandleToMintedMap.clear();
-    m_writingContext.writtenSourceEntityHandles.clear();
     m_writingContext.ambiguousSourceHandles.clear();
     m_dxfClassesFrozen = false;
+    m_leftOut.clear();
 }
 
-bool dxfRW::write(DRW_Interface *interface_, DRW::Version ver, bool bin) try {
-    beginOperationDiagnostic(DRW::OperationKind::Write);
+bool dxfRW::write(DRW_Interface *interface_, DRW::Version ver, bool bin) {
+    return writeImpl(interface_, ver, bin, nullptr, nullptr);
+}
+
+bool dxfRW::writeVerified(DRW_Interface *interface_, DRW::Version ver, bool bin,
+                         DRW_StagedFileVerifier verifier, void* context) {
+    if (!verifier) {
+        error = DRW::BAD_OPEN;
+        return false;
+    }
+    return writeImpl(interface_, ver, bin, verifier, context);
+}
+
+bool dxfRW::writeImpl(DRW_Interface *interface_, DRW::Version ver, bool bin,
+                     DRW_StagedFileVerifier verifier, void* context) try {
     if (!isSupportedDxfWriteVersion(ver)) {
-        return setError(DRW::BAD_VERSION);
+        error = DRW::BAD_VERSION;
+        return false;
     }
     if (interface_ == nullptr) {
-        return setError(DRW::BAD_UNKNOWN);
+        error = DRW::BAD_OPEN;
+        return false;
     }
     if (m_reservationFailureGeneration
         != m_consumedReservationFailureGeneration) {
         m_consumedReservationFailureGeneration =
             m_reservationFailureGeneration;
-        recordOperationDiagnostic(
-            DRW::OperationPhase::Allocation,
-            DRW::OperationCause::ResourceLimit,
-            "handle-reservation", "a reserved DXF handle could not be allocated");
-        return setError(DRW::BAD_OPEN);
+        error = DRW::BAD_OPEN;
+        return false;
     }
     resetDxfWriteSession();
     version = ver;
@@ -2082,17 +1484,16 @@ bool dxfRW::write(DRW_Interface *interface_, DRW::Version ver, bool bin) try {
         fileName, binFile ? std::ios::binary : std::ios::openmode(0));
     if (!output.open()) {
         m_writeError = true;
-        return setError(DRW::BAD_OPEN);
+        error = DRW::BAD_OPEN;
+        return false;
     }
     std::ofstream& filestr = output.stream();
     const auto failWrite = [&]() {
         writer.reset();
         output.abort();
         m_writeError = true;
-        recordOperationDiagnostic(
-            DRW::OperationPhase::Emit, DRW::OperationCause::WriteFailure,
-            "emit-failure", "DXF output generation failed");
-        return setError(DRW::BAD_OPEN);
+        error = DRW::BAD_OPEN;
+        return false;
     };
     if (binFile) {
         //write sentinel
@@ -2226,34 +1627,25 @@ bool dxfRW::write(DRW_Interface *interface_, DRW::Version ver, bool bin) try {
     writer.reset();
     if (!isOk)
         return failWrite();
-    if (!output.commit()) {
-        recordOperationDiagnostic(
-            DRW::OperationPhase::Commit, DRW::OperationCause::CommitFailure,
-            "commit-failure", "DXF output could not be published");
-        output.abort();
-        m_writeError = true;
-        return setError(DRW::BAD_OPEN);
-    }
+    // The write callbacks are void: one can fail without touching the stream.
+    // Ask before publishing, so a rejected traversal leaves the destination
+    // exactly as it was.
+    if (!iface->finalizeDxfWrite())
+        return failWrite();
+    if (!(verifier ? output.commitVerified(verifier, context) : output.commit()))
+        return failWrite();
     return true;
 }
 catch (const std::exception&) {
     writer.reset();
     m_writeError = true;
-    recordOperationDiagnostic(DRW::OperationPhase::Callback,
-                              DRW::OperationCause::CallbackException,
-                              "callback-exception",
-                              "a consumer callback threw during DXF write");
-    setError(DRW::BAD_OPEN);
+    error = DRW::BAD_OPEN;
     return false;
 }
 catch (...) {
     writer.reset();
     m_writeError = true;
-    recordOperationDiagnostic(DRW::OperationPhase::Callback,
-                              DRW::OperationCause::CallbackException,
-                              "callback-exception",
-                              "a consumer callback threw during DXF write");
-    setError(DRW::BAD_OPEN);
+    error = DRW::BAD_OPEN;
     return false;
 }
 
@@ -2288,7 +1680,7 @@ void dxfRW::seedReservedDxf() {
         0x21,  // ENDBLK "*Model_Space"
     };
     for (std::uint32_t h : fixed)
-        m_handleAllocator->reserve(h);
+        m_handleAllocator.reserve(h);
 }
 
 bool dxfRW::writeRequiredString(int code, const std::string& value) {
@@ -2351,9 +1743,14 @@ bool dxfRW::preflightDxfClasses() {
     return true;
 }
 
-bool dxfRW::rejectUnsupportedDxfWrite() noexcept {
-    m_writeError = true;
-    return false;
+bool dxfRW::leaveOutUnsupported(const char *recordName) noexcept {
+    try {
+        ++m_leftOut[std::string(recordName) + " (not in this DXF version)"];
+        return true;
+    } catch (...) {
+        m_writeError = true;
+        return false;
+    }
 }
 
 bool dxfRW::failDxfWrite() noexcept {
@@ -2368,8 +1765,7 @@ bool dxfRW::validateHatchPayload(const DRW_Hatch *ent) const {
     };
     if (ent == nullptr || !ent->validateDxf()
         || !isSafeDxfRecordText(ent->name)
-        || ent->isGradient < 0 || ent->isGradient > 1
-        || (ent->isGradient != 0 && !isSafeDxfRecordText(ent->gradName))
+        || !isSafeDxfRecordText(ent->gradName)
         || !isFiniteDxfCoord(ent->basePoint)
         || !isFiniteDxfCoord(ent->extPoint)
         || ent->solid < 0 || ent->solid > 1
@@ -2450,15 +1846,13 @@ bool dxfRW::validateHatchPayload(const DRW_Hatch *ent) const {
         if (!isFiniteDxfCoord(point))
             return false;
     }
-    if (ent->isGradient != 0) {
-        for (const auto& stop : ent->gradColors) {
-            if (!std::isfinite(stop.value) || stop.rgb < -1
-                || stop.rgb > 0xFFFFFF || stop.aciColor < 0
-                || stop.aciColor > std::numeric_limits<std::uint16_t>::max()
-                || !isSafeDxfRecordText(stop.colorName)
-                || !isSafeDxfRecordText(stop.colorBookName))
-                return false;
-        }
+    for (const auto& stop : ent->gradColors) {
+        if (!std::isfinite(stop.value) || stop.rgb < -1
+            || stop.rgb > 0xFFFFFF || stop.aciColor < 0
+            || stop.aciColor > std::numeric_limits<std::uint16_t>::max()
+            || !isSafeDxfRecordText(stop.colorName)
+            || !isSafeDxfRecordText(stop.colorBookName))
+            return false;
     }
 
     if (const auto *polygon = dynamic_cast<const DRW_MPolygon*>(ent)) {
@@ -2467,11 +1861,22 @@ bool dxfRW::validateHatchPayload(const DRW_Hatch *ent) const {
             || polygon->fillColorAci > std::numeric_limits<std::uint16_t>::max()
             || polygon->fillColorRgb < -1
             || polygon->fillColorRgb > 0xFFFFFF
-            || (polygon->annotatedBoundary != 0
-                && polygon->annotatedBoundary != 1)
             || polygon->degenerateLoops < 0
+            || polygon->mpVersion < 0
+            || polygon->mpVersion > 32767
+            || polygon->annotatedBoundary != 0
             || !isSafeDxfRecordText(polygon->fillColorName))
             return false;
+        // ODA emits each MPOLYGON loop as a bulge polyline (DXF path bit 2);
+        // reject the record if any loop cannot be flattened. Round-tripping a
+        // record whose loops the writer would drop would not be lossless.
+        for (const auto& loop : polygon->looplist) {
+            if (!loop)
+                return false;
+            DRW_LWPolyline tmp;
+            if (!DRW_MPolygon::polylineLoop(*loop, tmp))
+                return false;
+        }
     }
     return true;
 }
@@ -2481,13 +1886,8 @@ bool dxfRW::preflightTableEntry(const DRW_TableEntry *ent) {
         m_writeError = true;
         return false;
     }
-    if (version < DRW::AC1014) {
-        if (!ent->appData.empty() || !ent->reactorHandles.empty()
-            || ent->xDictHandle != 0) {
-            m_writeError = true;
-            return false;
-        }
-    } else if (!isValidDxfAppData(ent->appData)) {
+    // R12 has no application data: writeTableEntryAppData leaves it out.
+    if (version >= DRW::AC1014 && !isValidDxfAppData(ent->appData)) {
         m_writeError = true;
         return false;
     }
@@ -2502,40 +1902,6 @@ bool dxfRW::writeEntity(DRW_Entity *ent, bool captureSourceHandle,
     // RS_Entity::sourceHandle() (getEntityAttributes). A unique source may
     // already have a planned handle so BLOCK_RECORD {BLKREFS} can refer to it.
     const std::uint32_t sourceHandle = ent->handle;
-    const bool isModelerEntity =
-        dynamic_cast<DRW_ModelerGeometry *>(ent) != nullptr;
-    if (captureSourceHandle && sourceHandle != 0) {
-        const bool alreadyWritten =
-            m_writingContext.writtenSourceEntityHandles.count(sourceHandle)
-            != 0;
-        if (alreadyWritten
-            && (isModelerEntity
-                || m_writingContext.modelerSourceHandleToMintedMap.count(
-                       sourceHandle) != 0)) {
-            // A code-320 key cannot disambiguate two emitted entities, even
-            // if source-handle planning reused the same output handle.
-            return failDxfWrite();
-        }
-        if (!alreadyWritten) {
-            const std::size_t mutationCheckpoint =
-                m_dxfWriteMutations.size();
-            if (m_recordStateScopeDepth != 0) {
-                m_dxfWriteMutations.push_back({
-                    DxfWriteMutationKind::WrittenSourceEntityHandleInsert,
-                    {}, sourceHandle, 0, false});
-            }
-            try {
-                const auto inserted =
-                    m_writingContext.writtenSourceEntityHandles.insert(
-                        sourceHandle);
-                if (!inserted.second)
-                    m_dxfWriteMutations.resize(mutationCheckpoint);
-            } catch (...) {
-                m_dxfWriteMutations.resize(mutationCheckpoint);
-                throw;
-            }
-        }
-    }
     std::uint32_t emittedHandle = 0;
     if (captureSourceHandle && sourceHandle != 0
         && m_writingContext.ambiguousSourceHandles.count(sourceHandle) == 0) {
@@ -2600,39 +1966,6 @@ bool dxfRW::writeEntity(DRW_Entity *ent, bool captureSourceHandle,
             m_dxfWriteMutations.resize(mutationCheckpoint);
             throw;
         }
-
-        if (isModelerEntity) {
-            const auto source =
-                m_writingContext.sourceHandleToMintedMap.find(sourceHandle);
-            if (source == m_writingContext.sourceHandleToMintedMap.end()
-                || source->second != ent->handle) {
-                return failDxfWrite();
-            }
-            const auto modeler =
-                m_writingContext.modelerSourceHandleToMintedMap.find(
-                    sourceHandle);
-            if (modeler !=
-                m_writingContext.modelerSourceHandleToMintedMap.end()) {
-                return failDxfWrite();
-            }
-            const std::size_t modelerMutationCheckpoint =
-                m_dxfWriteMutations.size();
-            if (m_recordStateScopeDepth != 0) {
-                m_dxfWriteMutations.push_back({
-                    DxfWriteMutationKind::ModelerSourceHandleInsert, {},
-                    sourceHandle, ent->handle, false});
-            }
-            try {
-                const auto inserted =
-                    m_writingContext.modelerSourceHandleToMintedMap.emplace(
-                        sourceHandle, ent->handle);
-                if (!inserted.second)
-                    m_dxfWriteMutations.resize(modelerMutationCheckpoint);
-            } catch (...) {
-                m_dxfWriteMutations.resize(modelerMutationCheckpoint);
-                throw;
-            }
-        }
     }
     writer->writeString(5, toHexStr(ent->handle));
     // R2000+ DXF requires a code-330 owner handle (soft-pointer to the owning
@@ -2656,16 +1989,18 @@ bool dxfRW::writeEntity(DRW_Entity *ent, bool captureSourceHandle,
         }
         writer->writeString(330, toHexStr(ownerHandle));
     }
-    if (!ent->reactorHandles.empty() && !hasReactorsAppGroup) {
+    const std::vector<std::uint32_t> reactors = resolveReferences(ent->reactorHandles);
+    if (!reactors.empty() && !hasReactorsAppGroup) {
         writer->writeString(102, "{ACAD_REACTORS");
-        for (const std::uint32_t reactor : ent->reactorHandles) {
+        for (const std::uint32_t reactor : reactors) {
             writer->writeString(330, toHexStr(reactor));
         }
         writer->writeString(102, "}");
     }
-    if (ent->xDictHandle != 0 && !hasXDictionaryAppGroup) {
+    const std::uint32_t xDictHandle = resolveReference(ent->xDictHandle);
+    if (xDictHandle != 0 && !hasXDictionaryAppGroup) {
         writer->writeString(102, "{ACAD_XDICTIONARY");
-        writer->writeString(360, toHexStr(ent->xDictHandle));
+        writer->writeString(360, toHexStr(xDictHandle));
         writer->writeString(102, "}");
     }
     if (version > DRW::AC1009) {
@@ -2731,8 +2066,8 @@ bool dxfRW::writeEntity(DRW_Entity *ent, bool captureSourceHandle,
     return true;
 }
 
-bool dxfRW::writeSequenceEnd(std::uint32_t ownerHandle) {
-    if (writer == nullptr || ownerHandle == DRW::NoHandle
+bool dxfRW::writeSequenceEnd(const DRW_Entity &owner) {
+    if (writer == nullptr || owner.handle == DRW::NoHandle
         || writer->hasWriteError()) {
         m_writeError = true;
         return false;
@@ -2747,20 +2082,42 @@ bool dxfRW::writeSequenceEnd(std::uint32_t ownerHandle) {
         return false;
     }
     if (version > DRW::AC1014
-        && !writer->writeString(330, toHexStr(ownerHandle))) {
+        && !writer->writeString(330, toHexStr(owner.handle))) {
         m_writeError = true;
         return false;
     }
-    if (version > DRW::AC1009
-        && (!writer->writeString(100, "AcDbEntity")
-            || !writer->writeString(8, "0"))) {
-        m_writeError = true;
-        return false;
+    // A SEQEND is not drawn, but real DXF/DWG still ties it to its owning
+    // POLYLINE/INSERT's layer, linetype and color -- like a VERTEX -- rather
+    // than defaulting to layer "0"/BYLAYER as this record's own construction
+    // would. Left as "0" (hardcoded) this dropped the owner's layer outright,
+    // and a name-only linetype reference the owner alone still used could
+    // vanish between it and here.
+    if (version > DRW::AC1009) {
+        if (!writer->writeString(100, "AcDbEntity")) {
+            m_writeError = true;
+            return false;
+        }
+        writer->writeUtf8String(8, owner.layer);
+        writer->writeUtf8String(6, owner.lineType);
+        writer->writeInt16(62, owner.color);
+        if (!writer->writeString(100, "AcDbSequenceEnd")) {
+            m_writeError = true;
+            return false;
+        }
+    } else {
+        writer->writeUtf8Caps(8, owner.layer);
+        writer->writeUtf8Caps(6, owner.lineType);
+        writer->writeInt16(62, owner.color);
     }
     return !writer->hasWriteError();
 }
 
-bool dxfRW::writeAppData(const std::list<std::list<DRW_Variant>>& appData) {
+bool dxfRW::writeAppData(const std::list<std::list<DRW_Variant>>& sourceAppData) {
+    // Reactors and extension dictionaries kept as application data (a table
+    // record's, say) name their targets like the typed ones do.
+    const std::list<std::list<DRW_Variant>> appData = m_referenceResolver
+        ? resolveAppDataReferences(sourceAppData)
+        : sourceAppData;
     // Validate every application-data group before writing its opener.  This
     // keeps malformed nesting or union storage from producing a partial 102
     // group in the containing record.
@@ -2872,28 +2229,10 @@ bool dxfRW::writeAppData(const std::list<std::list<DRW_Variant>>& appData) {
 
             bool written = false;
             switch (data.type()) {
-            case DRW_Variant::STRING: {
-                if (data.content.s == nullptr) {
-                    m_writeError = true;
-                    return false;
-                }
-                std::string value = *data.content.s;
-                if (isDxfHandleReferenceCode(data.code())) {
-                    std::uint64_t parsed = 0;
-                    const char* begin = value.data();
-                    const char* end = begin + value.size();
-                    const auto result = std::from_chars(begin, end, parsed, 16);
-                    if (result.ec == std::errc{} && result.ptr == end
-                        && parsed <= std::numeric_limits<std::uint32_t>::max()) {
-                        const std::uint32_t remapped = remapObjectHandle(
-                            static_cast<std::uint32_t>(parsed));
-                        if (remapped != parsed)
-                            value = toHexStr(remapped);
-                    }
-                }
-                written = writer->writeString(data.code(), value);
+            case DRW_Variant::STRING:
+                written = data.content.s != nullptr
+                    && writer->writeString(data.code(), *data.content.s);
                 break;
-            }
             case DRW_Variant::INTEGER:
                 written = writer->writeInt32(data.code(), data.content.i);
                 break;
@@ -2930,8 +2269,7 @@ bool dxfRW::writeTableEntryAppData(const DRW_TableEntry& entry) {
     if (version < DRW::AC1014) {
         if (!entry.appData.empty() || !entry.reactorHandles.empty()
             || entry.xDictHandle != 0) {
-            m_writeError = true;
-            return false;
+            noteLeftOut("application data of a table record (R12)");
         }
         return true;
     }
@@ -2957,14 +2295,14 @@ bool dxfRW::writeTableEntryAppData(const DRW_TableEntry& entry) {
         return false;
     };
 
-    if (!entry.reactorHandles.empty() && !hasAppGroup("ACAD_REACTORS")) {
+    const std::vector<std::uint32_t> reactors = resolveReferences(entry.reactorHandles);
+    if (!reactors.empty() && !hasAppGroup("ACAD_REACTORS")) {
         if (!writer->writeString(102, "{ACAD_REACTORS")) {
             m_writeError = true;
             return false;
         }
-        for (const std::uint32_t reactor : entry.reactorHandles) {
-            if (!writer->writeString(330,
-                                     toHexStr(remapObjectHandle(reactor)))) {
+        for (const std::uint32_t reactor : reactors) {
+            if (!writer->writeString(330, toHexStr(reactor))) {
                 m_writeError = true;
                 return false;
             }
@@ -2974,10 +2312,10 @@ bool dxfRW::writeTableEntryAppData(const DRW_TableEntry& entry) {
             return false;
         }
     }
-    if (entry.xDictHandle != 0 && !hasAppGroup("ACAD_XDICTIONARY")) {
+    const std::uint32_t xDictHandle = resolveReference(entry.xDictHandle);
+    if (xDictHandle != 0 && !hasAppGroup("ACAD_XDICTIONARY")) {
         if (!writer->writeString(102, "{ACAD_XDICTIONARY")
-            || !writer->writeString(
-                360, toHexStr(remapObjectHandle(entry.xDictHandle)))
+            || !writer->writeString(360, toHexStr(xDictHandle))
             || !writer->writeString(102, "}")) {
             m_writeError = true;
             return false;
@@ -3001,26 +2339,15 @@ bool dxfRW::writeLineType(DRW_LType *ent){
               });
     //do not write linetypes handled by library
     if (strname == "BYLAYER" || strname == "BYBLOCK" || strname == "CONTINUOUS") {
-        const auto cached = std::find_if(
-            m_canonicalLineTypeMetadata.cbegin(),
-            m_canonicalLineTypeMetadata.cend(),
-            [&strname](const DRW_LType& candidate) {
-                return dxfSymbolNameKey(candidate.name) == strname;
-            });
-        const bool hasMetadata = !ent->appData.empty() || !ent->extData.empty()
-            || !ent->reactorHandles.empty() || ent->xDictHandle != 0;
-        if (hasMetadata && cached == m_canonicalLineTypeMetadata.cend()) {
-            m_writeError = true;
-            return false;
-        }
-        if (cached != m_canonicalLineTypeMetadata.cend()
-            && (cached->handle != ent->handle
-                || cached->xDictHandle != ent->xDictHandle
-                || cached->reactorHandles != ent->reactorHandles
-                || cached->appData.size() != ent->appData.size()
-                || cached->extData.size() != ent->extData.size())) {
-            m_writeError = true;
-            return false;
+        noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle),
+                              strname == "BYBLOCK"   ? 0x14u
+                              : strname == "BYLAYER" ? 0x15u
+                                                     : 0x16u);
+        // These mandatory records are emitted before the interface callback,
+        // without the application data a source file may attach to them.
+        if (!ent->appData.empty() || !ent->extData.empty()
+            || !ent->reactorHandles.empty() || ent->xDictHandle != 0) {
+            noteLeftOut("application data of a built-in linetype");
         }
         return true;
     }
@@ -3046,11 +2373,7 @@ bool dxfRW::writeLineType(DRW_LType *ent){
     std::uint32_t allocatedHandle = 0;
     if (version > DRW::AC1009 && !allocateDxfHandle(allocatedHandle))
         return false;
-    if (ent->handle != 0
-        && !bindSourceEntityHandle(ent->handle, allocatedHandle)) {
-        m_writeError = true;
-        return false;
-    }
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle);
     write(writer->writeString(0, "LTYPE"));
     if (version > DRW::AC1009) {
         write(writer->writeString(5, toHexStr(allocatedHandle)));
@@ -3077,8 +2400,10 @@ bool dxfRW::writeLineType(DRW_LType *ent){
             write(writer->writeInt16(74, segment.shapeFlags));
             if (segment.shapeFlags != 0) {
                 write(writer->writeInt16(75, segment.complexShapeCode));
-                write(writer->writeString(
-                    340, toHexStr(segment.styleHandle.ref)));
+                const std::uint32_t styleHandle =
+                    resolveReference(segment.styleHandle.ref);
+                if (styleHandle != 0)
+                    write(writer->writeString(340, toHexStr(styleHandle)));
                 write(writer->writeDouble(46, segment.scale));
                 write(writer->writeDouble(50, segment.rotation * ARAD));
                 write(writer->writeDouble(44, segment.xOffset));
@@ -3101,6 +2426,7 @@ bool dxfRW::writeLineType(DRW_LType *ent){
         return false;
     }
     state.commit();
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle);
     return true;
 }
 
@@ -3162,7 +2488,10 @@ bool dxfRW::writeLayer(DRW_Layer *ent){
             write(writer->writeBool(290, ent->plotF));
             write(writer->writeInt16(370,
                                      DRW_LW_Conv::lineWidth2dxfInt(ent->lWeight)));
-            write(writer->writeString(390, "F"));
+            // The plot style names an object the caller writes; without
+            // one the layer names none.
+            if (!ent->handlePlotS.empty())
+                write(writer->writeString(390, ent->handlePlotS));
         }
     } else
         write(writer->writeUtf8Caps(6, ent->lineType));
@@ -3180,6 +2509,7 @@ bool dxfRW::writeLayer(DRW_Layer *ent){
         return false;
     }
     state.commit();
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle != 0 ? allocatedHandle : 0x10u);
     return true;
 }
 
@@ -3260,6 +2590,7 @@ bool dxfRW::writeTextstyle(DRW_Textstyle *ent){
         return false;
     }
     state.commit();
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle);
     return true;
 }
 
@@ -3278,6 +2609,7 @@ bool dxfRW::writeVport(DRW_Vport *ent){
     std::uint32_t allocatedHandle = 0;
     if (version > DRW::AC1009 && !allocateDxfHandle(allocatedHandle))
         return false;
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle);
     writer->writeString(0, "VPORT");
     if (version > DRW::AC1009) {
         writer->writeString(5, toHexStr(allocatedHandle));
@@ -3336,10 +2668,12 @@ bool dxfRW::writeVport(DRW_Vport *ent){
         writer->writeDouble(132, ent->ucsYAxis.z);
         writer->writeInt16(79, ent->ucsOrthoType);
         writer->writeDouble(146, ent->ucsElevation);
-        if (ent->namedUcsHandle != 0)
-            writer->writeString(345, toHexStr(ent->namedUcsHandle));
-        if (ent->baseUcsHandle != 0)
-            writer->writeString(346, toHexStr(ent->baseUcsHandle));
+        const std::uint32_t namedUcs = resolveReference(ent->namedUcsHandle);
+        const std::uint32_t baseUcs = resolveReference(ent->baseUcsHandle);
+        if (namedUcs != 0)
+            writer->writeString(345, toHexStr(namedUcs));
+        if (baseUcs != 0)
+            writer->writeString(346, toHexStr(baseUcs));
         if (version > DRW::AC1018) {
             writer->writeInt16(60, ent->gridBehavior);
             writer->writeInt16(61, ent->gridMajorLines);
@@ -3352,12 +2686,17 @@ bool dxfRW::writeVport(DRW_Vport *ent){
                 writer->writeInt32(421, ent->ambientColorRgb);
             if (!ent->ambientColorName.empty())
                 writer->writeUtf8String(431, ent->ambientColorName);
-            if (ent->backgroundHandle != 0)
-                writer->writeString(332, toHexStr(ent->backgroundHandle));
-            if (ent->visualStyleHandle != 0)
-                writer->writeString(348, toHexStr(ent->visualStyleHandle));
-            if (ent->m_sunHandle != 0)
-                writer->writeString(361, toHexStr(ent->m_sunHandle));
+            const std::uint32_t background =
+                resolveReference(ent->backgroundHandle);
+            const std::uint32_t visualStyle =
+                resolveReference(ent->visualStyleHandle);
+            const std::uint32_t sun = resolveReference(ent->m_sunHandle);
+            if (background != 0)
+                writer->writeString(332, toHexStr(background));
+            if (visualStyle != 0)
+                writer->writeString(348, toHexStr(visualStyle));
+            if (sun != 0)
+                writer->writeString(361, toHexStr(sun));
     }
     }
     bool result = !writer->hasWriteError();
@@ -3374,17 +2713,13 @@ bool dxfRW::writeVport(DRW_Vport *ent){
         return false;
     }
     state.commit();
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle);
     return true;
 }
 
 bool dxfRW::writeDimstyle(DRW_Dimstyle *ent){
     if (!preflightTableEntry(ent))
         return false;
-    if (version > DRW::AC1018
-        && ent->dimfxlon != 0 && ent->dimfxlon != 1) {
-        m_writeError = true;
-        return false;
-    }
 
     // Validate dynamic DIMSTYLE overrides before the record prefix is
     // emitted.  Unknown codes are rejected rather than silently dropped;
@@ -3409,11 +2744,6 @@ bool dxfRW::writeDimstyle(DRW_Dimstyle *ent){
                 && value->content.s == nullptr)
             || (value->type() == DRW_Variant::DOUBLE
                 && !std::isfinite(value->content.d))) {
-            m_writeError = true;
-            return false;
-        }
-        if (dxfDimstyleVariableIsBoolean(value->code())
-            && value->i_val() != 0 && value->i_val() != 1) {
             m_writeError = true;
             return false;
         }
@@ -3550,9 +2880,8 @@ bool dxfRW::writeDimstyle(DRW_Dimstyle *ent){
     if (version > DRW::AC1014) {
         wI(289, ent->dimatfit);
     }
-    if (version > DRW::AC1018 && ent->dimfxlon != 0
-        && !dimVarCodes.count(290))
-        writer->writeBool(290, ent->dimfxlon != 0);
+    if ( version > DRW::AC1018 && ent->dimfxlon !=0 )
+        wI(290, ent->dimfxlon);
     if (version > DRW::AC1009) {
         const std::string txstyname = dxfSymbolNameKey(ent->dimtxsty);
         if (!dimVarCodes.count(340) && textStyleMap.count(txstyname) > 0) {
@@ -3586,12 +2915,7 @@ bool dxfRW::writeDimstyle(DRW_Dimstyle *ent){
             continue;
         switch (v->type()) {
             case DRW_Variant::STRING:  writer->writeUtf8String(v->code(), v->c_str()); break;
-            case DRW_Variant::INTEGER:
-                if (dxfDimstyleVariableIsBoolean(v->code()))
-                    writer->writeBool(v->code(), v->i_val() != 0);
-                else
-                    writer->writeInt16(v->code(), v->i_val());
-                break;
+            case DRW_Variant::INTEGER: writer->writeInt16(v->code(), v->i_val()); break;
             case DRW_Variant::INTEGER64: writer->writeInt64(v->code(), v->i64_val()); break;
             case DRW_Variant::DOUBLE:  writer->writeDouble(v->code(), v->d_val()); break;
             default: break;
@@ -3611,6 +2935,7 @@ bool dxfRW::writeDimstyle(DRW_Dimstyle *ent){
         return false;
     }
     state.commit();
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle);
     return true;
 }
 
@@ -3625,6 +2950,7 @@ bool dxfRW::writeView(DRW_View *ent){
     std::uint32_t allocatedHandle = 0;
     if (version > DRW::AC1009 && !allocateDxfHandle(allocatedHandle))
         return false;
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle);
     bool result = writer->writeString(0, "VIEW");
     if (version > DRW::AC1009) {
         writer->writeString(5, toHexStr(allocatedHandle));
@@ -3680,20 +3006,29 @@ bool dxfRW::writeView(DRW_View *ent){
             writer->writeInt32(421, ent->m_ambientColorRgb);
         if (!ent->m_ambientColorName.empty())
             writer->writeUtf8String(431, ent->m_ambientColorName);
-        if (ent->m_backgroundHandle != 0)
-            writer->writeString(332, toHexStr(ent->m_backgroundHandle));
-        if (ent->m_visualStyleHandle != 0)
-            writer->writeString(348, toHexStr(ent->m_visualStyleHandle));
-        if (ent->m_sunHandle != 0)
-            writer->writeString(361, toHexStr(ent->m_sunHandle));
-        if (ent->m_liveSectionHandle != 0)
-            writer->writeString(334, toHexStr(ent->m_liveSectionHandle));
+        const std::uint32_t background =
+            resolveReference(ent->m_backgroundHandle);
+        const std::uint32_t visualStyle =
+            resolveReference(ent->m_visualStyleHandle);
+        const std::uint32_t sun = resolveReference(ent->m_sunHandle);
+        const std::uint32_t liveSection =
+            resolveReference(ent->m_liveSectionHandle);
+        if (background != 0)
+            writer->writeString(332, toHexStr(background));
+        if (visualStyle != 0)
+            writer->writeString(348, toHexStr(visualStyle));
+        if (sun != 0)
+            writer->writeString(361, toHexStr(sun));
+        if (liveSection != 0)
+            writer->writeString(334, toHexStr(liveSection));
     }
     if (version > DRW::AC1009 && ent->hasUCS) {
-        if (ent->baseUCS_ID != 0)
-            writer->writeString(346, toHexStr(ent->baseUCS_ID));
-        if (ent->namedUCS_ID != 0)
-            writer->writeString(345, toHexStr(ent->namedUCS_ID));
+        const std::uint32_t baseUcs = resolveReference(ent->baseUCS_ID);
+        const std::uint32_t namedUcs = resolveReference(ent->namedUCS_ID);
+        if (baseUcs != 0)
+            writer->writeString(346, toHexStr(baseUcs));
+        if (namedUcs != 0)
+            writer->writeString(345, toHexStr(namedUcs));
     }
     if (!writeTableEntryAppData(*ent))
         result = false;
@@ -3708,6 +3043,7 @@ bool dxfRW::writeView(DRW_View *ent){
         return false;
     }
     state.commit();
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle);
     return true;
 }
 
@@ -3724,6 +3060,7 @@ bool dxfRW::writeUCS(DRW_UCS *ent){
     std::uint32_t allocatedHandle = 0;
     if (version > DRW::AC1009 && !allocateDxfHandle(allocatedHandle))
         return false;
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle);
     write(writer->writeString(0, "UCS"));
     if (version > DRW::AC1009) {
         write(writer->writeString(5, toHexStr(allocatedHandle)));
@@ -3750,10 +3087,14 @@ bool dxfRW::writeUCS(DRW_UCS *ent){
         write(writer->writeDouble(33, ent->orthoOrigin.z));
         write(writer->writeInt16(79, ent->orthoType));
         write(writer->writeDouble(146, ent->elevation));
-        if (ent->baseUcsHandle.ref != 0)
-            write(writer->writeString(346, toHexStr(ent->baseUcsHandle.ref)));
-        if (ent->namedUcsHandle.ref != 0)
-            write(writer->writeString(345, toHexStr(ent->namedUcsHandle.ref)));
+        const std::uint32_t baseUcs =
+            resolveReference(ent->baseUcsHandle.ref);
+        const std::uint32_t namedUcs =
+            resolveReference(ent->namedUcsHandle.ref);
+        if (baseUcs != 0)
+            write(writer->writeString(346, toHexStr(baseUcs)));
+        if (namedUcs != 0)
+            write(writer->writeString(345, toHexStr(namedUcs)));
     }
     if (!writeTableEntryAppData(*ent))
         result = false;
@@ -3768,6 +3109,7 @@ bool dxfRW::writeUCS(DRW_UCS *ent){
         return false;
     }
     state.commit();
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle);
     return true;
 }
 
@@ -3784,8 +3126,10 @@ bool dxfRW::writeAppId(DRW_AppId *ent){
                   return static_cast<char>(std::toupper(ch));
               });
     //do not write mandatory ACAD appId, handled by library
-    if (strname == "ACAD")
+    if (strname == "ACAD") {
+        noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), 0x12u);
         return true;
+    }
     RecordStateScope state(*this, ent);
     DxfWriterRecordScope record(*writer);
     std::uint32_t allocatedHandle = 0;
@@ -3819,22 +3163,80 @@ bool dxfRW::writeAppId(DRW_AppId *ent){
         return false;
     }
     state.commit();
+    noteTableRecordHandle(static_cast<std::uint32_t>(ent->handle), allocatedHandle);
     return true;
+}
+
+std::vector<std::uint32_t> dxfRW::resolveReferences(
+    const std::vector<std::uint32_t> &handles) const {
+    std::vector<std::uint32_t> resolved;
+    resolved.reserve(handles.size());
+    for (const std::uint32_t handle : handles) {
+        const std::uint32_t written = resolveReference(handle);
+        if (written != 0)
+            resolved.push_back(written);
+    }
+    return resolved;
+}
+
+std::list<std::list<DRW_Variant>> dxfRW::resolveAppDataReferences(
+    const std::list<std::list<DRW_Variant>> &appData) {
+    const auto handleOf = [](const DRW_Variant &value, std::uint32_t &handle) {
+        if (value.type() == DRW_Variant::INTEGER) {
+            handle = static_cast<std::uint32_t>(value.i_val());
+            return true;
+        }
+        if (value.type() != DRW_Variant::STRING || value.content.s == nullptr
+            || value.content.s->empty())
+            return false;
+        char *end = nullptr;
+        const unsigned long long parsed =
+            std::strtoull(value.content.s->c_str(), &end, 16);
+        if (end == nullptr || *end != '\0'
+            || parsed > std::numeric_limits<std::uint32_t>::max())
+            return false;
+        handle = static_cast<std::uint32_t>(parsed);
+        return true;
+    };
+    std::list<std::list<DRW_Variant>> resolved;
+    for (const auto &group : appData) {
+        const DRW_Variant *opener = group.empty() ? nullptr : &group.front();
+        const std::string marker = opener != nullptr && opener->code() == 102
+                && opener->type() == DRW_Variant::STRING && opener->content.s != nullptr
+            ? *opener->content.s : std::string{};
+        const std::string name =
+            !marker.empty() && marker.front() == '{' ? marker.substr(1) : marker;
+        const int referenceCode = name == "ACAD_REACTORS" ? 330
+                                : name == "ACAD_XDICTIONARY" ? 360 : 0;
+        if (referenceCode == 0) {
+            resolved.push_back(group);
+            continue;
+        }
+        std::list<DRW_Variant> kept;
+        bool namesSomething = false;
+        for (const DRW_Variant &value : group) {
+            std::uint32_t handle = 0;
+            if (value.code() != referenceCode || !handleOf(value, handle)) {
+                kept.push_back(value);
+                namesSomething = namesSomething || value.code() == referenceCode;
+                continue;
+            }
+            const std::uint32_t written = resolveReference(handle);
+            if (written == 0)
+                continue; // names nothing written
+            kept.emplace_back(referenceCode, toHexStr(written));
+            namesSomething = true;
+        }
+        if (namesSomething)
+            resolved.push_back(std::move(kept));
+    }
+    return resolved;
 }
 
 std::uint32_t dxfRW::remapEntityHandle(std::uint32_t sourceHandle) const {
     const auto it = m_writingContext.sourceHandleToMintedMap.find(sourceHandle);
     return it == m_writingContext.sourceHandleToMintedMap.end()
         ? sourceHandle : it->second;
-}
-
-std::uint32_t dxfRW::remapObjectHandle(std::uint32_t handle) const noexcept {
-    const auto structural = m_handleRemap.find(handle);
-    if (structural != m_handleRemap.end())
-        return structural->second;
-    const auto source = m_writingContext.sourceHandleToMintedMap.find(handle);
-    return source == m_writingContext.sourceHandleToMintedMap.end()
-        ? handle : source->second;
 }
 
 bool dxfRW::writePoint(DRW_Point *ent) {
@@ -3917,7 +3319,7 @@ bool dxfRW::write3DLine(DRW_3DLine *ent) {
     if (!preflightEntity(ent))
         return false;
     if (version < DRW::AC1015)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("3DLINE");
 
     EntityRecordScope scope(*this, ent);
     writer->writeString(0, "3DLINE");
@@ -4104,8 +3506,6 @@ bool dxfRW::writeEllipse(DRW_Ellipse *ent){
         DRW_Polyline pol;
         //RLZ: copy properties
         normalized.toPolyline(&pol, elParts);
-        if (pol.vertlist.empty())
-            return rejectUnsupportedDxfWrite();
         return writePolyline(&pol);
     }
     return !writer->hasWriteError();
@@ -4182,11 +3582,6 @@ bool dxfRW::writeSolid(DRW_Solid *ent){
 bool dxfRW::write3dface(DRW_3Dface *ent){
     if (!preflightEntity(ent))
         return false;
-    if (ent->invisibleflag < DRW_3Dface::NoEdge
-        || ent->invisibleflag > DRW_3Dface::AllEdges) {
-        m_writeError = true;
-        return false;
-    }
     EntityRecordScope scope(*this, ent);
     writer->writeString(0, "3DFACE");
     if (!writeEntity(ent))
@@ -4214,7 +3609,7 @@ bool dxfRW::write3dface(DRW_3Dface *ent){
 
 bool dxfRW::writeLWPolyline(DRW_LWPolyline *ent){
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("LWPOLYLINE");
     if (writer == nullptr || ent == nullptr || !ent->validatePayloadFields()) {
         m_writeError = true;
         return false;
@@ -4295,7 +3690,7 @@ bool dxfRW::writePolyline(DRW_Polyline *ent) {
     if (ent->defendwidth != 0) {
         writer->writeDouble(41, ent->defendwidth);
     }
-    if (ent->flags & 16 || ent->flags & 32 || ent->flags & 64) {
+    if (ent->flags & 16 || ent->flags & 32) {
         writer->writeInt16(71, ent->vertexcount);
         writer->writeInt16(72, ent->facecount);
     }
@@ -4309,14 +3704,7 @@ bool dxfRW::writePolyline(DRW_Polyline *ent) {
         writer->writeInt16(75, ent->curvetype);
     }
     DRW_Coord crd  = ent->extPoint;
-    // Classic 3D polylines, polygon meshes, and polyface meshes use WCS
-    // vertices; Autodesk's OCS rules do not define them as extrudable. DWG
-    // readers leave this unused field zero-initialized, which must not become
-    // an explicit zero-length DXF extrusion vector. Preserve extrusion only
-    // for the planar OCS polyline form.
-    constexpr int wcsPolylineFlags = 8 | 16 | 64;
-    const bool usesWcsVertices = (ent->flags & wcsPolylineFlags) != 0;
-    if (!usesWcsVertices && (crd.x != 0 || crd.y != 0 || crd.z != 1)) {
+    if (crd.x != 0 || crd.y != 0 || crd.z != 1) {
         writer->writeDouble(210, crd.x);
         writer->writeDouble(220, crd.y);
         writer->writeDouble(230, crd.z);
@@ -4327,12 +3715,7 @@ bool dxfRW::writePolyline(DRW_Polyline *ent) {
     const std::uint32_t parentHandle = ent->handle;
     for (const auto& vertex : ent->vertlist) {
         DRW_Vertex *v = vertex.get();
-        const bool polyfaceFace = (ent->flags & 64)
-            && (v->dwgSubtype() == DRW_Vertex::DwgSubtype::PolyfaceFace
-                || ((v->flags & 128) != 0 && (v->flags & 64) == 0));
-        // DWG VERTEX_PFACE_FACE has four indices but no flags field. The
-        // public typed subtype must supply DXF's required face-record bit.
-        const int dxfVertexFlags = polyfaceFace ? 128 : v->flags;
+        v->copyPresentationFrom(*ent);
         writer->writeString(0, "VERTEX");
         if (!writeEntity(v, /*captureSourceHandle=*/true, parentHandle))
             return false;
@@ -4341,14 +3724,14 @@ bool dxfRW::writePolyline(DRW_Polyline *ent) {
             // AcDbVertex (a face record uses ONLY AcDbFaceRecord). Mirrors
             // ezdxf polyline.py vertex classification; without it AutoCAD/ezdxf
             // mis-type 3D/mesh/polyface vertices.
-            if (polyfaceFace) {
+            if ((v->flags & 128) && (v->flags & 64)) {
                 writer->writeString(100, "AcDbFaceRecord");
             } else {
                 writer->writeString(100, "AcDbVertex");
-                if (dxfVertexFlags & 128)
+                if (v->flags & 128)
                     writer->writeString(100, "AcDbPolyFaceMeshVertex");
                 else if (ent->flags & 16)
-                    writer->writeString(100, "AcDbPolygonMeshVertex");
+                    writer->writeString(100, "AcDbPolyFaceMeshVertex");
                 else if (ent->flags & 32)
                     writer->writeString(100, "AcDbPolygonMeshVertex");
                 else if (ent->flags & 8)
@@ -4357,22 +3740,14 @@ bool dxfRW::writePolyline(DRW_Polyline *ent) {
                     writer->writeString(100, "AcDb2dVertex");
             }
         }
-        if (polyfaceFace) {
+        if ( (v->flags & 128) && !(v->flags & 64) ) {
             writer->writeDouble(10, 0);
             writer->writeDouble(20, 0);
             writer->writeDouble(30, 0);
         } else {
             writer->writeDouble(10, v->basePoint.x);
             writer->writeDouble(20, v->basePoint.y);
-            // The DWG reader folds a 2D POLYLINE's parent elevation into each
-            // typed Vertex2D for the public model. In DXF the parent POLYLINE
-            // owns that elevation; 2D VERTEX coordinates remain at OCS z=0.
-            // See ODA DWG spec §20.4.11/§20.4.16 and avoid duplicating it.
-            const double vertexZ =
-                v->dwgSubtype() == DRW_Vertex::DwgSubtype::Vertex2D
-                    ? 0.0
-                    : v->basePoint.z;
-            writer->writeDouble(30, vertexZ);
+            writer->writeDouble(30, v->basePoint.z);
         }
         if (v->stawidth != 0)
             writer->writeDouble(40, v->stawidth);
@@ -4380,13 +3755,13 @@ bool dxfRW::writePolyline(DRW_Polyline *ent) {
             writer->writeDouble(41, v->endwidth);
         if (v->bulge != 0)
             writer->writeDouble(42, v->bulge);
-        if (dxfVertexFlags != 0) {
-            writer->writeInt16(70, dxfVertexFlags);
+        if (v->flags != 0) {
+            writer->writeInt16(70, v->flags);
         }
-        if (dxfVertexFlags & 2) {
+        if (v->flags & 2) {
             writer->writeDouble(50, v->tgdir);
         }
-        if (dxfVertexFlags & 128) {
+        if ( v->flags & 128 ) {
             if (v->vindex1 != 0) {
                 writer->writeInt16(71, v->vindex1);
             }
@@ -4399,12 +3774,12 @@ bool dxfRW::writePolyline(DRW_Polyline *ent) {
             if (v->vindex4 != 0) {
                 writer->writeInt16(74, v->vindex4);
             }
-            if (!(ent->flags & 64)) {
+            if ( !(v->flags & 64) ) {
                 writer->writeInt32(91, v->identifier);
             }
         }
     }
-    if (!writeSequenceEnd(parentHandle))
+    if (!writeSequenceEnd(*ent))
         return false;
     if (!record.commit()) {
         m_writeError = true;
@@ -4417,13 +3792,13 @@ bool dxfRW::writePolyline(DRW_Polyline *ent) {
 bool dxfRW::writeSpline(DRW_Spline *ent){
     if (version > DRW::AC1009) {
         if (writer == nullptr || ent == nullptr
-            || !ent->validateDxf()
+            || !ent->validatePayloadFields(/*allowMixedLists=*/true)
             || ent->knotslist.size()
-                   > static_cast<std::size_t>(std::numeric_limits<std::int16_t>::max())
+                   > static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max())
             || ent->controllist.size()
-                   > static_cast<std::size_t>(std::numeric_limits<std::int16_t>::max())
+                   > static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max())
             || ent->fitlist.size()
-                   > static_cast<std::size_t>(std::numeric_limits<std::int16_t>::max())) {
+                   > static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max())) {
             m_writeError = true;
             return false;
         }
@@ -4437,23 +3812,23 @@ bool dxfRW::writeSpline(DRW_Spline *ent){
             return false;
     } else {
         // R12 has no SPLINE record and this writer does not approximate it.
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("SPLINE");
     }
     return !writer->hasWriteError();
 }
 
 bool dxfRW::writeHelix(DRW_Helix *ent){
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("HELIX");
     if (version > DRW::AC1009) {
         if (writer == nullptr || ent == nullptr
-            || !ent->validateDxf()
+            || !ent->validatePayloadFields(/*allowMixedLists=*/true)
             || ent->knotslist.size()
-                   > static_cast<std::size_t>(std::numeric_limits<std::int16_t>::max())
+                   > static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max())
             || ent->controllist.size()
-                   > static_cast<std::size_t>(std::numeric_limits<std::int16_t>::max())
+                   > static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max())
             || ent->fitlist.size()
-                   > static_cast<std::size_t>(std::numeric_limits<std::int16_t>::max())
+                   > static_cast<std::size_t>(std::numeric_limits<std::uint16_t>::max())
             || !std::isfinite(ent->axisBasePt.x)
             || !std::isfinite(ent->axisBasePt.y)
             || !std::isfinite(ent->axisBasePt.z)
@@ -4465,8 +3840,7 @@ bool dxfRW::writeHelix(DRW_Helix *ent){
             || !std::isfinite(ent->axisVector.z)
             || !std::isfinite(ent->radius)
             || !std::isfinite(ent->turns)
-            || !std::isfinite(ent->turnHeight)
-            || ent->constraintType > 2) {
+            || !std::isfinite(ent->turnHeight)) {
             m_writeError = true;
             return false;
         }
@@ -4516,7 +3890,7 @@ bool dxfRW::writeHatch(DRW_Hatch *ent){
         writer->writeDouble(210, ent->extPoint.x);
         writer->writeDouble(220, ent->extPoint.y);
         writer->writeDouble(230, ent->extPoint.z);
-        writer->writeUtf8String(2, ent->name);
+        writer->writeString(2, ent->name);
         writer->writeInt16(70, ent->solid);
         writer->writeInt16(71, ent->associative);
         const int loopCount = static_cast<int>(ent->looplist.size());
@@ -4650,7 +4024,7 @@ bool dxfRW::writeHatch(DRW_Hatch *ent){
         writer->writeInt16(75, ent->hstyle);
         writer->writeInt16(76, ent->hpattern);
         if (!ent->solid){
-            writer->writeDouble(52, ent->angle);
+            writer->writeDouble(52, ent->angle * ARAD);
             writer->writeDouble(41, ent->scale);
             writer->writeInt16(77, ent->doubleflag);
         }
@@ -4658,7 +4032,7 @@ bool dxfRW::writeHatch(DRW_Hatch *ent){
         const int nDefLines = static_cast<int>(ent->patternLines.size());
         writer->writeInt16(78, nDefLines);
         for (const DRW_Hatch::PatternLine &pl : ent->patternLines) {
-            writer->writeDouble(53, pl.angle);
+            writer->writeDouble(53, pl.angle * ARAD);
             writer->writeDouble(43, pl.baseX);
             writer->writeDouble(44, pl.baseY);
             writer->writeDouble(45, pl.offsetX);
@@ -4703,14 +4077,14 @@ bool dxfRW::writeHatch(DRW_Hatch *ent){
         if (!ent->extData.empty() && !writeExtData(ent->extData))
             return false;
     } else {
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("HATCH");
     }
     return !writer->hasWriteError();
 }
 
 bool dxfRW::writeMPolygon(DRW_MPolygon *ent){
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("MPOLYGON");
     if (version > DRW::AC1009) {
         if (!preflightEntity(ent) || !validateHatchPayload(ent)) {
             m_writeError = true;
@@ -4721,144 +4095,64 @@ bool dxfRW::writeMPolygon(DRW_MPolygon *ent){
         if (!writeEntity(ent))
             return false;
         writer->writeString(100, "AcDbMPolygon");
-        writer->writeInt16(70, ent->solid);
+        // ODA layout for an MPOLYGON record (DXF): 70 version, 10/20/30 elevation,
+        // 210/220/230 extrusion, 2 pattern name, 71 solid flag, 91 loop count.
+        writer->writeInt16(70, ent->mpVersion);
         writer->writeDouble(10, 0.0);
         writer->writeDouble(20, 0.0);
         writer->writeDouble(30, ent->basePoint.z);
         writer->writeDouble(210, ent->extPoint.x);
         writer->writeDouble(220, ent->extPoint.y);
         writer->writeDouble(230, ent->extPoint.z);
-        writer->writeUtf8String(2, ent->name);
-        writer->writeInt16(71, ent->associative);
+        writer->writeString(2, ent->name);
+        writer->writeInt16(71, ent->solid ? 1 : 0);
         const int loopCount = static_cast<int>(ent->looplist.size());
         writer->writeInt32(91, loopCount);
+        // ODA writes each loop as a bulge polyline (path bit 2). polylineLoop
+        // flattens LINE/ARC edges into vertices with bulges; validateHatchPayload
+        // has already refused the record if any loop was unflattenable, so this
+        // never fails here. 73 comes BEFORE 72 by position.
         for (int i = 0; i < loopCount; ++i) {
             DRW_HatchLoop *loop = ent->looplist.at(i).get();
-            writer->writeInt32(92, loop->type);
-            if ((loop->type & 2) == 2) {
-                DRW_LWPolyline *pl = nullptr;
-                if (!loop->objlist.empty())
-                    pl = dynamic_cast<DRW_LWPolyline*>(loop->objlist.at(0).get());
-                const bool hasBulge = pl && std::any_of(
-                    pl->vertlist.begin(), pl->vertlist.end(),
-                    [](const std::shared_ptr<DRW_Vertex2D>& v){ return v && v->bulge != 0.0; });
-                writer->writeInt16(72, hasBulge ? 1 : 0);
-                writer->writeInt16(73, pl ? (pl->flags & 1) : 0);
-                const int nv = pl ? static_cast<int>(pl->vertlist.size()) : 0;
-                writer->writeInt32(93, nv);
-                for (int v = 0; v < nv; ++v) {
-                    const auto &vtx = pl->vertlist.at(v);
-                    writer->writeDouble(10, vtx->x);
-                    writer->writeDouble(20, vtx->y);
-                    if (hasBulge)
-                        writer->writeDouble(42, vtx->bulge);
-                }
-                writer->writeInt32(97, static_cast<int>(loop->m_boundaryHandles.size()));
-                for (std::uint32_t h : loop->m_boundaryHandles)
-                    writer->writeString(330, toHexStr(h));
-            } else {
-                const int edgeCount = static_cast<int>(loop->objlist.size());
-                writer->writeInt32(93, edgeCount);
-                for (int j = 0; j < edgeCount; ++j) {
-                    switch ((loop->objlist.at(j))->eType) {
-                    case DRW::LINE: {
-                        writer->writeInt16(72, 1);
-                        DRW_Line* l = (DRW_Line*)loop->objlist.at(j).get();
-                        writer->writeDouble(10, l->basePoint.x);
-                        writer->writeDouble(20, l->basePoint.y);
-                        writer->writeDouble(11, l->secPoint.x);
-                        writer->writeDouble(21, l->secPoint.y);
-                        break; }
-                    case DRW::ARC: {
-                        writer->writeInt16(72, 2);
-                        DRW_Arc* a = (DRW_Arc*)loop->objlist.at(j).get();
-                        writer->writeDouble(10, a->basePoint.x);
-                        writer->writeDouble(20, a->basePoint.y);
-                        writer->writeDouble(40, a->radious);
-                        writer->writeDouble(50, a->staangle*ARAD);
-                        writer->writeDouble(51, a->endangle*ARAD);
-                        writer->writeInt16(73, a->isccw);
-                        break; }
-                    case DRW::ELLIPSE: {
-                        writer->writeInt16(72, 3);
-                        DRW_Ellipse* a = (DRW_Ellipse*)loop->objlist.at(j).get();
-                        DRW_Ellipse normalized = *a;
-                        normalized.correctAxis();
-                        writer->writeDouble(10, normalized.basePoint.x);
-                        writer->writeDouble(20, normalized.basePoint.y);
-                        writer->writeDouble(11, normalized.secPoint.x);
-                        writer->writeDouble(21, normalized.secPoint.y);
-                        writer->writeDouble(40, normalized.ratio);
-                        writer->writeDouble(50, normalized.staparam*ARAD);
-                        writer->writeDouble(51, normalized.endparam*ARAD);
-                        writer->writeInt16(73, normalized.isccw);
-                        break; }
-                    case DRW::SPLINE: {
-                        writer->writeInt16(72, 4);
-                        DRW_Spline* sp = (DRW_Spline*)loop->objlist.at(j).get();
-                        writer->writeInt32(94, sp->degree);
-                        const bool rational = (sp->flags & 0x4) != 0;
-                        const bool periodic = (sp->flags & 0x2) != 0;
-                        writer->writeInt16(73, rational ? 1 : 0);
-                        writer->writeInt16(74, periodic ? 1 : 0);
-                        writer->writeInt32(95, static_cast<int>(sp->knotslist.size()));
-                        writer->writeInt32(96, static_cast<int>(sp->controllist.size()));
-                        for (double k : sp->knotslist)
-                            writer->writeDouble(40, k);
-                        for (size_t k = 0; k < sp->controllist.size(); ++k) {
-                            const auto& cp = sp->controllist[k];
-                            if (!cp) continue;
-                            writer->writeDouble(10, cp->x);
-                            writer->writeDouble(20, cp->y);
-                            if (rational) {
-                                double w = (k < sp->weightlist.size()) ? sp->weightlist[k] : 1.0;
-                                writer->writeDouble(42, w);
-                            }
-                        }
-                        writer->writeInt32(97, static_cast<int>(sp->fitlist.size()));
-                        for (const auto& fp : sp->fitlist) {
-                            if (!fp) continue;
-                            writer->writeDouble(11, fp->x);
-                            writer->writeDouble(21, fp->y);
-                        }
-                        if (sp->tgStart.x != 0.0 || sp->tgStart.y != 0.0) {
-                            writer->writeDouble(12, sp->tgStart.x);
-                            writer->writeDouble(22, sp->tgStart.y);
-                        }
-                        if (sp->tgEnd.x != 0.0 || sp->tgEnd.y != 0.0) {
-                            writer->writeDouble(13, sp->tgEnd.x);
-                            writer->writeDouble(23, sp->tgEnd.y);
-                        }
-                        break; }
-                    default:
-                        break;
-                    }
-                }
-                writer->writeInt32(97, static_cast<int>(loop->m_boundaryHandles.size()));
-                for (std::uint32_t h : loop->m_boundaryHandles)
-                    writer->writeString(330, toHexStr(h));
+            DRW_LWPolyline pl;
+            if (!DRW_MPolygon::polylineLoop(*loop, pl)) {
+                m_writeError = true;
+                return false;
             }
+            const bool hasBulge = std::any_of(
+                pl.vertlist.begin(), pl.vertlist.end(),
+                [](const std::shared_ptr<DRW_Vertex2D>& v){ return v && v->bulge != 0.0; });
+            writer->writeInt32(92, loop->type | 2);
+            writer->writeInt16(73, pl.flags & 1);
+            writer->writeInt16(72, hasBulge ? 1 : 0);
+            const int nv = static_cast<int>(pl.vertlist.size());
+            writer->writeInt32(93, nv);
+            for (int v = 0; v < nv; ++v) {
+                const auto& vtx = pl.vertlist.at(v);
+                writer->writeDouble(10, vtx->x);
+                writer->writeDouble(20, vtx->y);
+                if (hasBulge)
+                    writer->writeDouble(42, vtx->bulge);
+            }
+            // ODA emits neither 97 nor 330 for an MPOLYGON loop.
         }
-        writer->writeInt16(75, ent->hstyle);
         writer->writeInt16(76, ent->hpattern);
         if (!ent->solid) {
-            writer->writeDouble(52, ent->angle);
+            writer->writeDouble(52, ent->angle * ARAD);
             writer->writeDouble(41, ent->scale);
             writer->writeInt16(77, ent->doubleflag);
-        }
-        if (ent->annotatedBoundary != 0)
-            writer->writeInt16(73, ent->annotatedBoundary);
-        const int nDefLines = static_cast<int>(ent->patternLines.size());
-        writer->writeInt16(78, nDefLines);
-        for (const DRW_Hatch::PatternLine &pl : ent->patternLines) {
-            writer->writeDouble(53, pl.angle);
-            writer->writeDouble(43, pl.baseX);
-            writer->writeDouble(44, pl.baseY);
-            writer->writeDouble(45, pl.offsetX);
-            writer->writeDouble(46, pl.offsetY);
-            writer->writeInt16(79, static_cast<int>(pl.dashList.size()));
-            for (double d : pl.dashList)
-                writer->writeDouble(49, d);
+            const int nDefLines = static_cast<int>(ent->patternLines.size());
+            writer->writeInt16(78, nDefLines);
+            for (const DRW_Hatch::PatternLine &pl : ent->patternLines) {
+                writer->writeDouble(53, pl.angle * ARAD);
+                writer->writeDouble(43, pl.baseX);
+                writer->writeDouble(44, pl.baseY);
+                writer->writeDouble(45, pl.offsetX);
+                writer->writeDouble(46, pl.offsetY);
+                writer->writeInt16(79, static_cast<int>(pl.dashList.size()));
+                for (double d : pl.dashList)
+                    writer->writeDouble(49, d);
+            }
         }
         if (ent->fillColorAci != 0)
             writer->writeInt16(63, ent->fillColorAci);
@@ -4900,7 +4194,7 @@ bool dxfRW::writeMPolygon(DRW_MPolygon *ent){
 
 bool dxfRW::writeLeader(DRW_Leader *ent){
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("LEADER");
     if (writer == nullptr || ent == nullptr || !ent->validatePayloadFields()
         || ent->vertexlist.size()
                > static_cast<std::size_t>(std::numeric_limits<std::int16_t>::max())) {
@@ -4969,7 +4263,7 @@ bool dxfRW::writeLeader(DRW_Leader *ent){
 }
 bool dxfRW::writeArcDimension(DRW_DimArc *d) {
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("ARC_DIMENSION");
     if (!preflightEntity(d))
         return false;
     EntityRecordScope scope(*this, d);
@@ -5028,7 +4322,7 @@ bool dxfRW::writeArcDimension(DRW_DimArc *d) {
 
 bool dxfRW::writeLargeRadialDimension(DRW_DimLargeRadial *d) {
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("LARGE_RADIAL_DIMENSION");
     if (!preflightEntity(d))
         return false;
     EntityRecordScope scope(*this, d);
@@ -5135,44 +4429,7 @@ bool dxfRW::writeDimension(DRW_Dimension *ent) {
         writer->writeDouble(11, ent->getTextPoint().x);
         writer->writeDouble(21, ent->getTextPoint().y);
         writer->writeDouble(31, ent->getTextPoint().z);
-        // DRW_Dimension::type carries DXF flags, while the concrete C++
-        // subtype is represented by eType.  Callers historically assigned
-        // DRW::DIMENSION to type (the entity enum value) when constructing a
-        // DRW_DimLinear/DRW_DimAligned; trusting that low nibble emitted a
-        // different subtype (often DIAMETRIC) and made AutoCAD reject the
-        // record.  Derive the subtype bits from the concrete subtype and
-        // preserve all other flags supplied by the caller.
-        int subtype = ent->type & 0x07;
-        switch (ent->eType) {
-        case DRW::DIMLINEAR:
-            subtype = 0;
-            break;
-        case DRW::DIMALIGNED:
-            subtype = 1;
-            break;
-        case DRW::DIMANGULAR:
-            subtype = 2;
-            break;
-        case DRW::DIMDIAMETRIC:
-            subtype = 3;
-            break;
-        case DRW::DIMRADIAL:
-            subtype = 4;
-            break;
-        case DRW::DIMANGULAR3P:
-            subtype = 5;
-            break;
-        case DRW::DIMORDINATE:
-            subtype = 6;
-            break;
-        default:
-            break;
-        }
-        // Bits 0..3 are the DXF subtype nibble.  Clear all four bits so an
-        // accidental assignment of DRW::DIMENSION (the entity enum value 8)
-        // cannot leak into the emitted subtype; preserve the documented
-        // high flags (associativity, ordinate axis, and anonymous-block bit).
-        const int dimType = (ent->type & ~0x0F) | subtype | 32;
+        const int dimType = ent->type | 32;
         writer->writeInt16(70, dimType);
         if ( !(ent->getText().empty()) )
             writer->writeUtf8String(1, ent->getText());
@@ -5313,7 +4570,7 @@ bool dxfRW::writeDimension(DRW_Dimension *ent) {
         if (!ent->extData.empty() && !writeExtData(ent->extData))
             return false;
     } else  {
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("DIMENSION");
     }
     return !writer->hasWriteError();
 }
@@ -5324,8 +4581,8 @@ bool dxfRW::writeInsert(DRW_Insert *ent){
         || !isSafeDxfRecordText(ent->name)
         || ent->colcount <= 0
         || ent->rowcount <= 0
-        || ent->colcount > std::numeric_limits<std::int16_t>::max()
-        || ent->rowcount > std::numeric_limits<std::int16_t>::max()
+        || ent->colcount > std::numeric_limits<std::uint16_t>::max()
+        || ent->rowcount > std::numeric_limits<std::uint16_t>::max()
         || std::any_of(ent->attlist.cbegin(), ent->attlist.cend(),
                        [](const auto& attribute) {
                            return attribute == nullptr
@@ -5383,7 +4640,7 @@ bool dxfRW::writeInsert(DRW_Insert *ent){
             if (att && !writeAttrib(att.get(), insertHandle))
                 return false;
         }
-        if (!writeSequenceEnd(insertHandle))
+        if (!writeSequenceEnd(*ent))
             return false;
     }
     if (writer->hasWriteError() || !record.commit()) {
@@ -5488,61 +4745,58 @@ bool dxfRW::writeTable(DRW_Table *ent){
     return !writer->hasWriteError();
 }
 
-/**
- * The background-fill groups of an MTEXT, for both writers that emit them.
- *
- * Group 90 says which background mode is in use; 45 and 63 describe a colour
- * fill and belong only to the mode that has one. Writing them for every
- * non-zero flag turns "absent" into "present and zero": a text-frame-only
- * MTEXT (flag 16) came out carrying a zero box scale, where the convention is
- * that the tag is absent and the scale is 1.5.
- *
- * R2007 is the floor for all of them. 421, 431 and 441 are optional and go out
- * only when set, so an MTEXT that asks for none of this keeps its byte stream.
- */
-bool dxfRW::writeMTextBackground(DRW_MText *ent) {
-    if (ent == nullptr || version < DRW::AC1021 || ent->m_backgroundFlags == 0)
-        return true;
-
-    const bool hasColourFill = (ent->m_backgroundFlags & 0x01) != 0;
-    if (hasColourFill)
-        writer->writeDouble(45, ent->m_backgroundScale);
-    writer->writeInt32(90, ent->m_backgroundFlags);
-    if (hasColourFill) {
-        // 63 is required even when the colour is given as a true colour or by
-        // name, so within this mode it goes out unconditionally.
-        writer->writeInt16(63, ent->m_backgroundColor);
-        if (ent->m_backgroundColorTrue >= 0)
-            writer->writeInt32(421, ent->m_backgroundColorTrue);
-        if (!ent->m_backgroundColorName.empty())
-            writer->writeUtf8String(431, ent->m_backgroundColorName);
+// MTEXT content: group-3 chunks, the rest in group 1.
+// Chunk on UTF-8 codepoint boundaries so a multi-byte character (or its
+// codepage/DBCS encoding, or a \U+/\M+ escape) is never split across the
+// group-3/group-1 records. Encoded per-codepoint chunks stay <=250 bytes.
+// A caret code (^I, ^J, "^ ") is one character of the text as well: its caret
+// stays in the group of the character after it.
+void dxfRW::writeMTextContent(const std::string& utf8) {
+    const auto codePointLength = [&utf8](std::size_t at) {
+        const unsigned char c = static_cast<unsigned char>(utf8[at]);
+        const std::size_t n = (c < 0x80) ? 1 : ((c >> 5) == 0x6) ? 2
+                            : ((c >> 4) == 0xE) ? 3 : ((c >> 3) == 0x1E) ? 4 : 1;
+        return std::min(n, utf8.size() - at);
+    };
+    std::vector<std::string> chunks;
+    std::string cur;
+    for (std::size_t p = 0; p < utf8.size(); ) {
+        std::size_t cl = codePointLength(p);
+        // Carets pair from the left: of "^^" the second is the character.
+        if (utf8[p] == '^' && p + cl < utf8.size())
+            cl += codePointLength(p + cl);
+        std::string enc = writer->fromUtf8String(utf8.substr(p, cl));
+        if (!cur.empty() && cur.size() + enc.size() > 250) {
+            chunks.push_back(cur);
+            cur.clear();
+        }
+        cur += enc;
+        p += cl;
     }
-    if (ent->m_backgroundTransparency != 0)
-        writer->writeInt32(441, ent->m_backgroundTransparency);
-    return !writer->hasWriteError();
+    chunks.push_back(cur);  // final (group 1); empty when text is empty
+    for (std::size_t k = 0; k + 1 < chunks.size(); ++k)
+        writer->writeString(3, chunks[k]);
+    writer->writeString(1, chunks.back());
 }
 
 bool dxfRW::writeEmbeddedMText(DRW_MText *ent) {
     if (ent == nullptr)
         return false;
 
-    writer->writeString(100, "Embedded Object");
+    // AutoCAD (R2018+) opens an embedded object with group 101, and ezdxf
+    // finds the MTEXT of a multi-line ATTRIB by it. The object runs to the end
+    // of the record or to the XDATA, which is the host entity's: nothing of
+    // ent->extData is written here.
+    writer->writeString(101, "Embedded Object");
     writer->writeDouble(10, ent->basePoint.x);
     writer->writeDouble(20, ent->basePoint.y);
     writer->writeDouble(30, ent->basePoint.z);
     writer->writeDouble(40, ent->height);
     writer->writeDouble(41, ent->widthscale);
-    // Group 46. DRW_Attrib::parseCode routes the embedded object's codes
-    // through DRW_MText::parseCode, which fills m_definedHeight; the DWG
-    // reader fills m_r2018RectHeight. Same group, two sources -- emitting only
-    // the DWG one meant an ATTRIB read from DXF lost its 46 on the way out.
-    const double definedHeight = ent->m_definedHeight != 0.0
-        ? ent->m_definedHeight : ent->m_r2018RectHeight;
-    if (definedHeight != 0.0)
-        writer->writeDouble(46, definedHeight);
+    writer->writeDouble(46, ent->m_r2018RectHeight);
     writer->writeInt16(71, ent->textgen);
     writer->writeInt16(72, ent->alignH);
-    writer->writeUtf8String(1, ent->text);
+    writeMTextContent(ent->text);
     if (!ent->style.empty())
         writer->writeUtf8String(7, ent->style);
     if (ent->extPoint.x != 0.0 || ent->extPoint.y != 0.0
@@ -5551,8 +4805,13 @@ bool dxfRW::writeEmbeddedMText(DRW_MText *ent) {
         writer->writeDouble(220, ent->extPoint.y);
         writer->writeDouble(230, ent->extPoint.z);
     }
-    if (ent->secPoint.x != 0.0 || ent->secPoint.y != 0.0
-        || ent->secPoint.z != 0.0) {
+    // The rotation goes out once: as the WCS x-axis, AutoCAD's spelling, when
+    // the caller has one, else as the angle. secPoint must be the direction
+    // that angle describes, or zero; readers disagree on which of 11 and 50
+    // wins when both are present.
+    const bool hasXAxis = ent->secPoint.x != 0.0 || ent->secPoint.y != 0.0
+        || ent->secPoint.z != 0.0;
+    if (hasXAxis) {
         writer->writeDouble(11, ent->secPoint.x);
         writer->writeDouble(21, ent->secPoint.y);
         writer->writeDouble(31, ent->secPoint.z);
@@ -5561,14 +4820,18 @@ bool dxfRW::writeEmbeddedMText(DRW_MText *ent) {
         writer->writeDouble(42, ent->m_r2018ExtentsWidth);
     if (ent->m_r2018ExtentsHeight != 0.0)
         writer->writeDouble(43, ent->m_r2018ExtentsHeight);
-    if (ent->angle != 0.0)
+    if (!hasXAxis && ent->angle != 0.0)
         writer->writeDouble(50, ent->angle);
-    writer->writeInt16(73, ent->linespacingStyle);
+    writer->writeInt16(73, ent->writtenLinespacingStyle());
     writer->writeDouble(44, ent->interlin);
-    if (!writeMTextBackground(ent))
-        return false;
-    if (!ent->extData.empty() && !writeExtData(ent->extData))
-        return false;
+    if (ent->m_backgroundFlags != 0) {
+        writer->writeDouble(45, ent->m_backgroundScale);
+        writer->writeInt32(90, ent->m_backgroundFlags);
+        writer->writeInt16(63, ent->m_backgroundColor);
+        if (ent->m_backgroundTrueColor >= 0)
+            writer->writeInt32(421, ent->m_backgroundTrueColor);
+        writer->writeInt32(441, ent->m_backgroundTransparency);
+    }
     return !writer->hasWriteError();
 }
 
@@ -5576,13 +4839,20 @@ bool dxfRW::writeAttributeR2018Features(DRW_Attrib *ent) {
     if (ent == nullptr || version < DRW::AC1032 || !ent->mtext)
         return true;
     std::uint8_t attributeType = ent->m_attributeType;
-    if (attributeType == 1)
+    if (attributeType <= 1)
         attributeType = ent->eType == DRW::ATTDEF ? 4 : 2;
     writer->writeInt16(71, attributeType);
-    writer->writeInt16(72, 0); // R2018 keep-duplicate-records placeholder.
-    writer->writeDouble(11, ent->mtext->basePoint.x);
-    writer->writeDouble(21, ent->mtext->basePoint.y);
-    writer->writeDouble(31, ent->mtext->basePoint.z);
+    writer->writeInt16(72, 0); // 0 in AutoCAD's files; not the lock-position flag (280)
+    // AutoCAD repeats the alignment point of AcDbText here, in the ATTRIB's
+    // OCS. An unjustified ATTRIB has none: it gets the MTEXT insertion point,
+    // where a justified one would have it.
+    const bool justified = ent->alignH != DRW_Text::HLeft
+        || ent->alignV != DRW_Text::VBaseLine;
+    const DRW_Coord& alignment =
+        justified ? ent->secPoint : ent->mtext->basePoint;
+    writer->writeDouble(11, alignment.x);
+    writer->writeDouble(21, alignment.y);
+    writer->writeDouble(31, alignment.z);
     return writeEmbeddedMText(ent->mtext.get());
 }
 
@@ -5772,7 +5042,7 @@ static double arcAlignedDxfValue(const UTF8STRING& value, double fallback) {
 
 bool dxfRW::writeRText(DRW_RText *ent) {
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("RTEXT");
     if (!preflightEntity(ent))
         return false;
     EntityRecordScope scope(*this, ent);
@@ -5798,7 +5068,7 @@ bool dxfRW::writeRText(DRW_RText *ent) {
 
 bool dxfRW::writeArcAlignedText(DRW_ArcAlignedText *ent) {
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("ARCALIGNEDTEXT");
     if (!preflightEntity(ent))
         return false;
     EntityRecordScope scope(*this, ent);
@@ -5872,7 +5142,7 @@ bool dxfRW::writeTolerance(DRW_Tolerance *ent){
 }
 
 bool dxfRW::writeMLine(DRW_MLine *ent) {
-    if (version <= DRW::AC1009) return rejectUnsupportedDxfWrite();
+    if (version <= DRW::AC1009) return leaveOutUnsupported("MLINE");
     if (ent == nullptr || writer == nullptr || !ent->validatePayloadFields()) {
         m_writeError = true;
         return false;
@@ -5926,20 +5196,25 @@ bool dxfRW::writeMLine(DRW_MLine *ent) {
 }
 
 bool dxfRW::writeUnderlay(DRW_Underlay *ent) {
-    if (version <= DRW::AC1009) return rejectUnsupportedDxfWrite();
+    if (version <= DRW::AC1009) return leaveOutUnsupported("UNDERLAY");
     if (ent == nullptr || writer == nullptr || !ent->validatePayloadFields()
         || ent->clipBoundary.size() > DRW_Underlay::kMaxClipVertices
-        || ent->inverseClipBoundary.size() > DRW_Underlay::kMaxClipVertices
-        || (version <= DRW::AC1021
-            && (!ent->inverseClipBoundary.empty() || (ent->flags & 0x10) != 0))) {
+        || ent->inverseClipBoundary.size() > DRW_Underlay::kMaxClipVertices) {
         m_writeError = true;
         return false;
     }
     EntityRecordScope scope(*this, ent);
-    const bool hasInverseClip = !ent->inverseClipBoundary.empty()
-                                || (ent->flags & 0x10) != 0;
-    const std::uint8_t wireFlags =
-        hasInverseClip ? static_cast<std::uint8_t>(ent->flags | 0x10) : ent->flags;
+    bool hasInverseClip = !ent->inverseClipBoundary.empty()
+                          || (ent->flags & 0x10) != 0;
+    if (hasInverseClip && version <= DRW::AC1021) {
+        // R2007 and older have no inverted clip: the underlay is clipped by its
+        // boundary alone.
+        noteLeftOut("inverted clip of an underlay (R2007 and older)");
+        hasInverseClip = false;
+    }
+    const std::uint8_t wireFlags = hasInverseClip
+        ? static_cast<std::uint8_t>(ent->flags | 0x10)
+        : static_cast<std::uint8_t>(ent->flags & ~0x10);
     const char* tag = (ent->kind == DRW_Underlay::DGN) ? "DGNUNDERLAY"
                     : (ent->kind == DRW_Underlay::DWF) ? "DWFUNDERLAY"
                     : "PDFUNDERLAY";
@@ -5984,7 +5259,7 @@ bool dxfRW::writeUnderlay(DRW_Underlay *ent) {
 }
 
 bool dxfRW::writeUnderlayDefinition(DRW_UnderlayDefinition *ent) {
-    if (version <= DRW::AC1009) return rejectUnsupportedDxfWrite();
+    if (version <= DRW::AC1009) return leaveOutUnsupported("UNDERLAY definition");
     if (!preflightTableEntry(ent))
         return false;
     const char* tag = (ent->kind == DRW_UnderlayDefinition::DGN) ? "DGNDEFINITION"
@@ -6016,38 +5291,9 @@ bool dxfRW::writeMText(DRW_MText *ent){
         writer->writeDouble(30, ent->basePoint.z);
         writer->writeDouble(40, ent->height);
         writer->writeDouble(41, ent->widthscale);
-        // Defined height, R2007+. Read by DRW_MText and never written, so a
-        // DXF-to-DXF pass dropped it.
-        if (version >= DRW::AC1021 && ent->m_definedHeight != 0.0)
-            writer->writeDouble(46, ent->m_definedHeight);
         writer->writeInt16(71, ent->textgen);
         writer->writeInt16(72, ent->alignH);
-        // Chunk on UTF-8 codepoint boundaries so a multi-byte character (or
-        // its codepage/DBCS encoding, or a \U+/\M+ escape) is never split
-        // across the group-3/group-1 records. The previous code split the
-        // post-codec byte string at a fixed 250 bytes, corrupting DBCS pairs
-        // and escape sequences. Encoded per-codepoint chunks stay <=250 bytes;
-        // for pure-ASCII text the output is byte-identical to the old 250-split.
-        const std::string& utf8 = ent->text;
-        std::vector<std::string> chunks;
-        std::string cur;
-        for (std::size_t p = 0; p < utf8.size(); ) {
-            unsigned char c = static_cast<unsigned char>(utf8[p]);
-            std::size_t cl = (c < 0x80) ? 1 : ((c >> 5) == 0x6) ? 2
-                           : ((c >> 4) == 0xE) ? 3 : ((c >> 3) == 0x1E) ? 4 : 1;
-            if (p + cl > utf8.size()) cl = utf8.size() - p;
-            std::string enc = writer->fromUtf8String(utf8.substr(p, cl));
-            if (!cur.empty() && cur.size() + enc.size() > 250) {
-                chunks.push_back(cur);
-                cur.clear();
-            }
-            cur += enc;
-            p += cl;
-        }
-        chunks.push_back(cur);  // final (group 1); empty when text is empty
-        for (std::size_t k = 0; k + 1 < chunks.size(); ++k)
-            writer->writeString(3, chunks[k]);
-        writer->writeString(1, chunks.back());
+        writeMTextContent(ent->text);
         writer->writeUtf8String(7, ent->style);
         writer->writeDouble(210, ent->extPoint.x);
         writer->writeDouble(220, ent->extPoint.y);
@@ -6062,27 +5308,13 @@ bool dxfRW::writeMText(DRW_MText *ent){
             writer->writeDouble(21, ent->secPoint.y);
             writer->writeDouble(31, ent->secPoint.z);
         }
-        writer->writeInt16(73, ent->linespacingStyle);  // linespacing style (was: alignV)
+        writer->writeInt16(73, ent->writtenLinespacingStyle());  // linespacing style
         writer->writeDouble(44, ent->interlin);
 //RLZ ... 11, 21, 31 needed?
-        // Background fill. DRW_MText has always read 45, 63, 90, 421 and 441
-        // and this writer emitted none of them, so every MTEXT with a filled
-        // background came out of a DXF-to-DXF pass with the fill gone --
-        // silently, in a file that still held the text.
-        //
-        // 45, 90 and 63 travel together: the reference calls all three
-        // required once any of them is used, and 63 required even when the
-        // colour is given as a true colour or by name. The optional two are
-        // written only when set, so a plain MTEXT's byte stream is unchanged.
-        //
-        // R2007 is where background fill arrives; writing it into an older
-        // revision would produce groups that revision has no meaning for.
-        if (!writeMTextBackground(ent))
-            return false;
         if (!ent->extData.empty() && !writeExtData(ent->extData))
             return false;
     } else {
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("MTEXT");
     }
     return !writer->hasWriteError();
 }
@@ -6093,7 +5325,7 @@ bool dxfRW::writeLight(DRW_Light *ent) {
     // from a DWG are carried on LibreCAD's metadata shelf and would otherwise be
     // dropped on DWG->DXF export; this re-emits them (D4 write-path preservation).
     if (version < DRW::AC1021)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("LIGHT");
     if (!preflightEntity(ent))
         return false;
     EntityRecordScope scope(*this, ent);
@@ -6137,7 +5369,7 @@ bool dxfRW::writeCamera(DRW_Camera *ent) {
     if (!preflightEntity(ent))
         return false;
     if (version < DRW::AC1015)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("CAMERA");
     EntityRecordScope scope(*this, ent);
     writer->writeString(0, "CAMERA");
     if (!writeEntity(ent))
@@ -6154,7 +5386,7 @@ bool dxfRW::writeGeoPositionMarker(DRW_GeoPositionMarker *ent) {
     if (!preflightEntity(ent))
         return false;
     if (version < DRW::AC1027)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("GEOPOSITIONMARKER");
     if (ent->m_enableFrameText && ent->mtext == nullptr) {
         m_writeError = true;
         return false;
@@ -6177,13 +5409,11 @@ bool dxfRW::writeGeoPositionMarker(DRW_GeoPositionMarker *ent) {
     writer->writeBool(290, ent->m_enableFrameText);
     if (ent->m_enableFrameText) {
         // The DXF form stores the embedded object's insertion point separately
-        // before the standard Embedded Object MTEXT subclass.
+        // before the Embedded Object marker and the MTEXT groups it opens.
         writer->writeDouble(11, ent->m_position.x);
         writer->writeDouble(21, ent->m_position.y);
         writer->writeDouble(31, ent->m_position.z);
-        DRW_MText embedded(*ent->mtext);
-        embedded.extData.clear();
-        if (!writeEmbeddedMText(&embedded))
+        if (!writeEmbeddedMText(ent->mtext.get()))
             return false;
     }
     if (!ent->extData.empty() && !writeExtData(ent->extData))
@@ -6195,7 +5425,7 @@ bool dxfRW::writeSectionObject(DRW_SectionObject *ent) {
     if (!preflightEntity(ent))
         return false;
     if (version < DRW::AC1021)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("SECTIONOBJECT");
     if (ent->m_verts.size() > DRW_SectionObject::kMaxVertices
         || ent->m_blVerts.size() > DRW_SectionObject::kMaxVertices) {
         m_writeError = true;
@@ -6237,7 +5467,7 @@ bool dxfRW::writeSectionObject(DRW_SectionObject *ent) {
 
 bool dxfRW::writeMesh(DRW_Mesh *ent) {
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("MESH");
     if (ent == nullptr || writer == nullptr || !ent->validateDxfOutput()) {
         m_writeError = true;
         return false;
@@ -6291,9 +5521,11 @@ bool dxfRW::writeMesh(DRW_Mesh *ent) {
 bool dxfRW::writeShape(DRW_Shape *ent) {
     if (!preflightEntity(ent))
         return false;
-    // DXF SHAPE (AcDbShape). The DWG stores only a glyph index; the glyph name
-    // lives in the external .shx and is unrecoverable, so group 2 carries the
-    // SHAPEFILE/STYLE record name (resolved on read), matching libredwg/ACadSharp.
+    // DXF SHAPE (AcDbShape). A reader finds the shape by its name, group 2, in
+    // the shape files of the drawing. The caller must supply that glyph name,
+    // either from DXF group 2 or from the external SHX directory. A DWG's
+    // STYLE record name does not identify the glyph. A SHAPE without a name
+    // is left out and counted in leftOut().
     // m_rotation/m_oblique are radians (DRW_Shape::parseDwg keeps them un-scaled,
     // unlike DRW_Text) -> convert to DXF degrees.
     const auto finite = [](const DRW_Coord& point) {
@@ -6307,6 +5539,10 @@ bool dxfRW::writeShape(DRW_Shape *ent) {
         m_writeError = true;
         return false;
     }
+    if (ent->m_styleName.empty()) {
+        noteLeftOut("SHAPE without a name");
+        return true;
+    }
     EntityRecordScope scope(*this, ent);
     writer->writeString(0, "SHAPE");
     if (!writeEntity(ent))
@@ -6319,8 +5555,7 @@ bool dxfRW::writeShape(DRW_Shape *ent) {
     writer->writeDouble(20, ent->m_insertionPoint.y);
     writer->writeDouble(30, ent->m_insertionPoint.z);
     writer->writeDouble(40, ent->m_scale);            // size
-    if (!ent->m_styleName.empty())
-        writer->writeUtf8String(2, ent->m_styleName); // shape (style) name
+    writer->writeUtf8String(2, ent->m_styleName);     // shape (style) name
     writer->writeDouble(50, ent->m_rotation * ARAD);  // radians -> degrees
     if (ent->m_widthFactor != 1.0)
         writer->writeDouble(41, ent->m_widthFactor);
@@ -6502,7 +5737,7 @@ bool dxfRW::writeViewport(DRW_Viewport *ent) {
     if (version > DRW::AC1015)
         writer->writeInt16(170, ent->shadePlotMode);
     if (version > DRW::AC1018) {
-        writer->writeBool(292, ent->useDefaultLighting);
+        writer->writeInt16(292, ent->useDefaultLighting ? 1 : 0);
         writer->writeInt16(282, ent->defaultLightingType);
         writer->writeDouble(141, ent->brightness);
         writer->writeDouble(142, ent->contrast);
@@ -6539,8 +5774,13 @@ bool dxfRW::writeViewport(DRW_Viewport *ent) {
 
 DRW_ImageDef* dxfRW::writeImage(DRW_Image *ent, std::string name){
     if (version <= DRW::AC1009) {
-        m_writeError = true;
-        return nullptr; // IMAGE is not available in ACAD R12 / earlier.
+        // IMAGE is not available in ACAD R12 / earlier; leave it out and
+        // count it, the same as every other version-gated writer, instead
+        // of failing the whole save. A null return with no write error set
+        // is how the caller (RS_FilterDXFRW::writeImage) tells the two
+        // apart.
+        leaveOutUnsupported("IMAGE");
+        return nullptr;
     }
     if (!preflightEntity(ent))
         return nullptr;
@@ -6685,18 +5925,18 @@ DRW_ImageDef* dxfRW::writeImage(DRW_Image *ent, std::string name){
     return id;
 }
 
-// MULTILEADER DXF write. Mirrors the entity-level field set captured by
-// DRW_MLeader::parseCode and emits the nested CONTEXT_DATA{} leader/root
-// structure, including break geometry, content transforms, and hard-pointer
-// handles. Unsupported pre-R2010 array variants remain outside this bounded
-// modern-context route and are retained by the raw carrier when present.
+// MULTILEADER DXF write.  Mirrors the entity-level field set captured by
+// DRW_MLeader::parseCode.  The CONTEXT_DATA{} block is NOT emitted yet —
+// a full faithful round-trip requires walking all roots/leader-lines
+// with their control-flow markers (302/304 open, 305/303/301 close);
+// follow-up.  For now the entity is written as a recognisable
+// AcDbMLeader stub plus its scalar fields; consumers that read it back
+// see all the override flags + style fields preserved.
 bool dxfRW::writeMultiLeader(DRW_MLeader *ent){
-    if (!preflightEntity(ent) || !ent->validateDxf()) {
-        m_writeError = true;
+    if (!preflightEntity(ent))
         return false;
-    }
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("MULTILEADER");
     EntityRecordScope scope(*this, ent);
     writer->writeString(0, "MULTILEADER");
     if (!writeEntity(ent))
@@ -6726,8 +5966,6 @@ bool dxfRW::writeMultiLeader(DRW_MLeader *ent){
         if (ctx.hasTextContents) {
             writer->writeUtf8String(304, ctx.textLabel);
             writeCoord(11, ctx.textNormal);
-            if (ctx.textStyleHandle.ref != 0)
-                writer->writeString(340, toHexStr(ctx.textStyleHandle.ref));
             writeCoord(12, ctx.textLocation);
             writeCoord(13, ctx.textDirection);
             writer->writeDouble(42, ctx.textRotation);
@@ -6759,11 +5997,6 @@ bool dxfRW::writeMultiLeader(DRW_MLeader *ent){
             writeCoord(16, ctx.blockScale);
             writer->writeDouble(46, ctx.blockRotation);
             writer->writeInt32(93, ctx.blockColor);
-            if (ctx.blockTableRecordHandle.ref != 0)
-                writer->writeString(341,
-                                    toHexStr(ctx.blockTableRecordHandle.ref));
-            for (double value : ctx.blockTransform)
-                writer->writeDouble(47, value);
         }
 
         for (const DRW_MLeaderRoot &root : ctx.roots) {
@@ -6774,18 +6007,10 @@ bool dxfRW::writeMultiLeader(DRW_MLeader *ent){
             writeCoord(11, root.direction);
             writer->writeInt32(90, root.leaderIndex);
             writer->writeDouble(40, root.landingDistance);
-            for (const auto &breakPair : root.breaks) {
-                writeCoord(12, breakPair.first);
-                writeCoord(13, breakPair.second);
-            }
             for (const DRW_MLeaderLeaderLine &line : root.leaderLines) {
                 writer->writeString(304, "LEADER_LINE{");
                 for (const DRW_Coord &point : line.points)
                     writeCoord(10, point);
-                for (const auto &breakPair : line.breaks) {
-                    writeCoord(11, breakPair.first);
-                    writeCoord(12, breakPair.second);
-                }
                 writer->writeInt32(90, line.segmentIndex);
                 writer->writeInt32(91, line.leaderLineIndex);
                 writer->writeInt32(93, line.overrideFlags);
@@ -6793,11 +6018,6 @@ bool dxfRW::writeMultiLeader(DRW_MLeader *ent){
                 writer->writeInt32(92, line.color);
                 writer->writeInt32(171, line.lineWeight);
                 writer->writeDouble(40, line.arrowSize);
-                if (line.lineTypeHandle.ref != 0)
-                    writer->writeString(340,
-                                        toHexStr(line.lineTypeHandle.ref));
-                if (line.arrowHandle.ref != 0)
-                    writer->writeString(341, toHexStr(line.arrowHandle.ref));
                 writer->writeString(305, "}");
             }
             writer->writeInt16(271, root.attachmentDirection);
@@ -6822,16 +6042,6 @@ bool dxfRW::writeMultiLeader(DRW_MLeader *ent){
     writer->writeDouble(41, ent->landingDistance);
     writer->writeDouble(42, ent->defaultArrowHeadSize);
     writer->writeInt16(172, ent->styleContentType);
-    if (ent->styleHandle.ref != 0)
-        writer->writeString(340, toHexStr(ent->styleHandle.ref));
-    if (ent->leaderLineTypeHandle.ref != 0)
-        writer->writeString(341, toHexStr(ent->leaderLineTypeHandle.ref));
-    if (ent->arrowHeadHandle.ref != 0)
-        writer->writeString(342, toHexStr(ent->arrowHeadHandle.ref));
-    if (ent->styleTextStyleHandle.ref != 0)
-        writer->writeString(343, toHexStr(ent->styleTextStyleHandle.ref));
-    if (ent->styleBlockHandle.ref != 0)
-        writer->writeString(344, toHexStr(ent->styleBlockHandle.ref));
     writer->writeInt16(173, ent->styleLeftAttach);
     writer->writeInt16(95, ent->styleRightAttach);
     writer->writeInt16(174, ent->styleTextAngleType);
@@ -6839,12 +6049,6 @@ bool dxfRW::writeMultiLeader(DRW_MLeader *ent){
     writer->writeInt32(92, ent->styleTextColor);
     writer->writeBool(292, ent->styleTextFrameEnabled);
     writer->writeInt32(93, ent->styleBlockColor);
-    if (ent->styleContentType == 1 || ent->styleBlockScale.x != 1.0 ||
-        ent->styleBlockScale.y != 1.0 || ent->styleBlockScale.z != 1.0) {
-        writer->writeDouble(10, ent->styleBlockScale.x);
-        writer->writeDouble(20, ent->styleBlockScale.y);
-        writer->writeDouble(30, ent->styleBlockScale.z);
-    }
     writer->writeDouble(43, ent->styleBlockRotation);
     writer->writeInt16(176, ent->styleAttachmentType);
     writer->writeBool(293, ent->isAnnotative);
@@ -6856,24 +6060,8 @@ bool dxfRW::writeMultiLeader(DRW_MLeader *ent){
     writer->writeInt16(273, ent->styleTopAttach);
     writer->writeInt16(272, ent->styleBottomAttach);
     writer->writeBool(295, ent->leaderExtendedToText);
-    if (version >= DRW::AC1024)
-        writer->writeInt16(270, ent->classVersion);
-    if (version <= DRW::AC1021) {
-        for (const DRW_MLeader::ArrowHeadEntry &entry : ent->arrowHeads) {
-            writer->writeBool(94, entry.isDefault);
-            if (entry.handle.ref != 0)
-                writer->writeString(345, toHexStr(entry.handle.ref));
-        }
-        for (const DRW_MLeader::BlockLabelEntry &entry : ent->blockLabels) {
-            if (entry.attDefHandle.ref != 0)
-                writer->writeString(330, toHexStr(entry.attDefHandle.ref));
-            writer->writeUtf8String(302, entry.labelText);
-            writer->writeInt16(177, entry.uiIndex);
-            writer->writeDouble(44, entry.width);
-        }
-    }
-    if (!ent->extData.empty() && !writeExtData(ent->extData))
-        return false;
+        if (!ent->extData.empty() && !writeExtData(ent->extData))
+            return false;
     return !writer->hasWriteError();
 }
 
@@ -6882,7 +6070,7 @@ bool dxfRW::writeWipeout(DRW_Wipeout *ent) {
     // subclass marker carrying the polygon (91 + 14/24) and frame flag (290).
     // No AcDbRasterImageDef is written: WIPEOUT carries no actual raster.
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("WIPEOUT");
     if (ent == nullptr || writer == nullptr || !ent->validatePayloadFields()
         || !ent->hasValidBoundary()) {
         m_writeError = true;
@@ -7145,7 +6333,7 @@ bool dxfRW::writePointCloudDef(DRW_PointCloudDef *ent) {
     if (!preflightTableEntry(ent))
         return false;
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("POINTCLOUDDEF");
 
     const char *recordName = "POINTCLOUDDEFINITION";
     const char *subclassName = "AcDbPointCloudDef";
@@ -7202,7 +6390,7 @@ bool dxfRW::writeNavisworksModelDef(DRW_NavisworksModelDef *ent) {
     if (!preflightTableEntry(ent))
         return false;
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("NAVISWORKSMODELDEF");
     if (ent->m_flags < 0 || ent->m_flags > DRW_NavisworksModelDef::kMaxFlags
         || ent->m_path.size() > DRW_NavisworksModelDef::kMaxPathLength) {
         m_writeError = true;
@@ -7232,7 +6420,7 @@ bool dxfRW::writePointCloudColorMap(DRW_PointCloudColorMap *ent) {
     if (!preflightTableEntry(ent))
         return false;
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("POINTCLOUDCOLORMAP");
     if (ent->m_classVersion < 0
         || ent->m_classVersion > DRW_PointCloudColorMap::kMaxClassVersion
         || ent->m_colorRamps.size() > DRW_PointCloudColorMap::kMaxRamps
@@ -7301,7 +6489,7 @@ bool dxfRW::writeNavisworksModel(DRW_NavisworksModel *ent) {
     if (!preflightEntity(ent))
         return false;
     if (version < DRW::AC1015)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("NAVISWORKSMODEL");
     if (!std::isfinite(ent->unitFactor)
         || !std::all_of(ent->transform.begin(), ent->transform.end(),
                         [](double value) { return std::isfinite(value); })) {
@@ -7330,28 +6518,13 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
         return false;
     }
     if (version <= DRW::AC1018)
-        return rejectUnsupportedDxfWrite();
-    if (!preflightEntity(ent)
-        || ent->modelerFormatVersion < 0
-        || ent->modelerFormatVersion > std::numeric_limits<std::int16_t>::max()
-        || ent->uIsolines < 0
-        || ent->uIsolines > std::numeric_limits<std::int16_t>::max()
-        || ent->vIsolines < 0
-        || ent->vIsolines > std::numeric_limits<std::int16_t>::max())
+        return leaveOutUnsupported("SURFACE");
+    if (!preflightEntity(ent))
         return false;
     const auto fail = [this]() {
         m_writeError = true;
         return false;
     };
-    if (ent->hasRawDwgBody || ent->rawDwgBodyBitSize != 0
-        || ent->dwgPayloadDecoded || ent->dwgClassNum != 0
-        || ent->hasDataStorageBinaryData() || ent->hasDataStorageRecord
-        || !ent->dataStorageData.empty()
-        || (!ent->rawAcisData.empty()
-            && (version > DRW::AC1024
-                || !hasDxfTextPayloadChunks(ent->rawAcisData,
-                                            ent->dxfPayloadChunks))))
-        return fail();
     std::string entType;
     const char *subclassType = nullptr;
     switch (ent->eType) {
@@ -7384,8 +6557,12 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
         return false;
     writer->writeString(100, "AcDbEntity");
     writer->writeString(100, "AcDbModelerGeometry");
-    if (!ent->rawAcisData.empty())
-        writeDxfTextChunks(writer.get(), ent->rawAcisData);
+    if (!ent->rawAcisData.empty()) {
+        if (isTextAcisPayload(ent->rawAcisData))
+            writeDxfTextChunks(writer.get(), ent->rawAcisData);
+        else
+            writeDxfBinaryChunks(writer.get(), ent->rawAcisData);
+    }
     writer->writeInt16(70, ent->modelerFormatVersion);
     writer->writeString(100, "AcDbSurface");
     writer->writeInt16(71, ent->uIsolines);
@@ -7395,10 +6572,8 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
     if (ent->eType == DRW::REVOLVEDSURFACE) {
         const auto *revolved = dynamic_cast<const DRW_RevolvedSurface *>(ent);
         if (revolved == nullptr
-            || revolved->id >
+            || revolved->classId >
                    static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
-            || revolved->dxfBinaryData.size() >
-                   DRW::kMaxDxfBinaryPayloadBytes
             || !std::isfinite(revolved->axisPoint.x)
             || !std::isfinite(revolved->axisPoint.y)
             || !std::isfinite(revolved->axisPoint.z)
@@ -7415,11 +6590,7 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
                             [](double value) { return std::isfinite(value); })) {
             return fail();
         }
-        writer->writeInt32(90, static_cast<std::int32_t>(revolved->id));
-        writer->writeInt32(90,
-                           static_cast<std::int32_t>(revolved->dxfBinaryData.size()));
-        if (!revolved->dxfBinaryData.empty())
-            writeDxfBinaryChunks(writer.get(), revolved->dxfBinaryData);
+        writer->writeInt32(90, static_cast<std::int32_t>(revolved->classId));
         writer->writeDouble(10, revolved->axisPoint.x);
         writer->writeDouble(20, revolved->axisPoint.y);
         writer->writeDouble(30, revolved->axisPoint.z);
@@ -7434,28 +6605,25 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
         writer->writeDouble(44, revolved->draftStartDistance);
         writer->writeDouble(45, revolved->draftEndDistance);
         writer->writeDouble(46, revolved->twistAngle);
-        writer->writeBool(290, revolved->solid);
-        writer->writeBool(291, revolved->closeToAxis);
+        writer->writeInt16(290, revolved->solid ? 1 : 0);
+        writer->writeInt16(291, revolved->closeToAxis ? 1 : 0);
     } else if (ent->eType == DRW::EXTRUDEDSURFACE) {
         const auto *extruded = dynamic_cast<const DRW_ExtrudedSurface *>(ent);
         const auto finiteCoord = [](const DRW_Coord& value) {
             return std::isfinite(value.x) && std::isfinite(value.y)
                 && std::isfinite(value.z);
         };
-        const auto validPathFlags = [](std::int32_t value) {
+        const auto validFlags = [](std::int32_t value) {
             return value >= 0 && value <=
-                static_cast<std::int32_t>(std::numeric_limits<std::int16_t>::max());
+                static_cast<std::int32_t>(std::numeric_limits<std::uint16_t>::max());
         };
         if (extruded == nullptr
             || extruded->classId >
                    static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
-            || extruded->dxfBinaryData.size() >
-                   DRW::kMaxDxfBinaryPayloadBytes
             || !finiteCoord(extruded->sweepVector)
             || !finiteCoord(extruded->referenceVector)
-            || extruded->sweepAlignmentFlags < 0
-            || extruded->sweepAlignmentFlags > 3
-            || !validPathFlags(extruded->pathFlags)
+            || !validFlags(extruded->sweepAlignmentFlags)
+            || !validFlags(extruded->pathFlags)
             || !std::all_of(extruded->extrudedTransform.begin(),
                             extruded->extrudedTransform.end(),
                             [](double value) { return std::isfinite(value); })
@@ -7474,10 +6642,6 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
             return fail();
         }
         writer->writeInt32(90, static_cast<std::int32_t>(extruded->classId));
-        writer->writeInt32(90,
-                           static_cast<std::int32_t>(extruded->dxfBinaryData.size()));
-        if (!extruded->dxfBinaryData.empty())
-            writeDxfBinaryChunks(writer.get(), extruded->dxfBinaryData);
         writer->writeDouble(10, extruded->sweepVector.x);
         writer->writeDouble(20, extruded->sweepVector.y);
         writer->writeDouble(30, extruded->sweepVector.z);
@@ -7493,14 +6657,14 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
             writer->writeDouble(46, value);
         for (double value : extruded->pathEntityTransform)
             writer->writeDouble(47, value);
-        writer->writeBool(290, extruded->solid);
+        writer->writeInt16(290, extruded->solid ? 1 : 0);
         writer->writeInt16(70, extruded->sweepAlignmentFlags);
         writer->writeInt16(71, extruded->pathFlags);
-        writer->writeBool(292, extruded->alignStart);
-        writer->writeBool(293, extruded->bank);
-        writer->writeBool(294, extruded->basePointSet);
-        writer->writeBool(295, extruded->sweepEntityTransformComputed);
-        writer->writeBool(296, extruded->pathEntityTransformComputed);
+        writer->writeInt16(292, extruded->alignStart ? 1 : 0);
+        writer->writeInt16(293, extruded->bank ? 1 : 0);
+        writer->writeInt16(294, extruded->basePointSet ? 1 : 0);
+        writer->writeInt16(295, extruded->sweepEntityTransformComputed ? 1 : 0);
+        writer->writeInt16(296, extruded->pathEntityTransformComputed ? 1 : 0);
         writer->writeDouble(11, extruded->referenceVector.x);
         writer->writeDouble(21, extruded->referenceVector.y);
         writer->writeDouble(31, extruded->referenceVector.z);
@@ -7510,9 +6674,9 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
             return std::isfinite(value.x) && std::isfinite(value.y)
                 && std::isfinite(value.z);
         };
-        const auto validPathFlags = [](std::int32_t value) {
+        const auto validFlags = [](std::int32_t value) {
             return value >= 0 && value <=
-                static_cast<std::int32_t>(std::numeric_limits<std::int16_t>::max());
+                static_cast<std::int32_t>(std::numeric_limits<std::uint16_t>::max());
         };
         const auto finiteMatrix = [](const auto& matrix) {
             return std::all_of(matrix.begin(), matrix.end(),
@@ -7523,12 +6687,11 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
                    static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
             || swept->pathEntityId >
                    static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
-            || swept->sweepData.size() > DRW::kMaxDxfBinaryPayloadBytes
-            || swept->pathData.size() > DRW::kMaxDxfBinaryPayloadBytes
+            || swept->sweepData.size() > DRW_SweptSurface::kMaxSweepDataSize
+            || swept->pathData.size() > DRW_SweptSurface::kMaxSweepDataSize
             || !finiteCoord(swept->referenceVector)
-            || swept->sweepAlignmentFlags < 0
-            || swept->sweepAlignmentFlags > 3
-            || !validPathFlags(swept->pathFlags)
+            || !validFlags(swept->sweepAlignmentFlags)
+            || !validFlags(swept->pathFlags)
             || !finiteMatrix(swept->sweepEntityTransformed)
             || !finiteMatrix(swept->pathEntityTransformed)
             || !finiteMatrix(swept->sweepEntityTransform)
@@ -7542,13 +6705,9 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
             return fail();
         }
         writer->writeInt32(90, static_cast<std::int32_t>(swept->sweepEntityId));
-        writer->writeInt32(90,
-                           static_cast<std::int32_t>(swept->sweepData.size()));
         if (!swept->sweepData.empty())
             writeDxfBinaryChunks(writer.get(), swept->sweepData);
-        writer->writeInt32(90, static_cast<std::int32_t>(swept->pathEntityId));
-        writer->writeInt32(90,
-                           static_cast<std::int32_t>(swept->pathData.size()));
+        writer->writeInt32(91, static_cast<std::int32_t>(swept->pathEntityId));
         if (!swept->pathData.empty())
             writeDxfBinaryChunks(writer.get(), swept->pathData);
         for (double value : swept->sweepEntityTransformed)
@@ -7565,14 +6724,14 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
             writer->writeDouble(46, value);
         for (double value : swept->pathEntityTransform)
             writer->writeDouble(47, value);
-        writer->writeBool(290, swept->solid);
+        writer->writeInt16(290, swept->solid ? 1 : 0);
         writer->writeInt16(70, swept->sweepAlignmentFlags);
         writer->writeInt16(71, swept->pathFlags);
-        writer->writeBool(292, swept->alignStart);
-        writer->writeBool(293, swept->bank);
-        writer->writeBool(294, swept->basePointSet);
-        writer->writeBool(295, swept->sweepEntityTransformComputed);
-        writer->writeBool(296, swept->pathEntityTransformComputed);
+        writer->writeInt16(292, swept->alignStart ? 1 : 0);
+        writer->writeInt16(293, swept->bank ? 1 : 0);
+        writer->writeInt16(294, swept->basePointSet ? 1 : 0);
+        writer->writeInt16(295, swept->sweepEntityTransformComputed ? 1 : 0);
+        writer->writeInt16(296, swept->pathEntityTransformComputed ? 1 : 0);
         writer->writeDouble(11, swept->referenceVector.x);
         writer->writeDouble(21, swept->referenceVector.y);
         writer->writeDouble(31, swept->referenceVector.z);
@@ -7589,9 +6748,6 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
                    static_cast<std::int32_t>(DRW_LoftedSurface::kMaxReferenceTokenCount)
             || lofted->numGuideCurves >
                    static_cast<std::int32_t>(DRW_LoftedSurface::kMaxReferenceTokenCount)
-            || lofted->planeNormalLoftingType < 0
-            || lofted->planeNormalLoftingType >
-                   std::numeric_limits<std::int16_t>::max()
             || lofted->dxfReferenceData.size() >
                    DRW_LoftedSurface::kMaxReferenceTokenCount
             || !finiteMatrix(lofted->loftEntityTransform)
@@ -7631,19 +6787,19 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
             else
                 writeDxfBinaryChunks(writer.get(), *value.binary());
         }
-        writer->writeInt16(70, lofted->planeNormalLoftingType);
+        writer->writeInt32(70, lofted->planeNormalLoftingType);
         writer->writeDouble(41, lofted->startDraftAngle);
         writer->writeDouble(42, lofted->endDraftAngle);
         writer->writeDouble(43, lofted->startDraftMagnitude);
         writer->writeDouble(44, lofted->endDraftMagnitude);
-        writer->writeBool(290, lofted->arcLengthParameterization);
-        writer->writeBool(291, lofted->noTwist);
-        writer->writeBool(292, lofted->alignDirection);
-        writer->writeBool(293, lofted->simpleSurfaces);
-        writer->writeBool(294, lofted->closedSurfaces);
-        writer->writeBool(295, lofted->solid);
-        writer->writeBool(296, lofted->ruledSurface);
-        writer->writeBool(297, lofted->virtualGuide);
+        writer->writeInt16(290, lofted->arcLengthParameterization ? 1 : 0);
+        writer->writeInt16(291, lofted->noTwist ? 1 : 0);
+        writer->writeInt16(292, lofted->alignDirection ? 1 : 0);
+        writer->writeInt16(293, lofted->simpleSurfaces ? 1 : 0);
+        writer->writeInt16(294, lofted->closedSurfaces ? 1 : 0);
+        writer->writeInt16(295, lofted->solid ? 1 : 0);
+        writer->writeInt16(296, lofted->ruledSurface ? 1 : 0);
+        writer->writeInt16(297, lofted->virtualGuide ? 1 : 0);
         if (lofted->pathCurveHandle != 0)
             writer->writeString(5, toHexStr(lofted->pathCurveHandle));
     } else if (ent->eType == DRW::NURBSURFACE) {
@@ -7653,15 +6809,13 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
                 && std::isfinite(value.z);
         };
         if (nurbs == nullptr
-            || nurbs->short170 >
-                   static_cast<std::uint16_t>(std::numeric_limits<std::int16_t>::max())
             || !finiteCoord(nurbs->uvec1) || !finiteCoord(nurbs->vvec1)
             || !finiteCoord(nurbs->uvec2) || !finiteCoord(nurbs->vvec2)) {
             return fail();
         }
         if (version >= DRW::AC1027) {
             writer->writeInt16(170, nurbs->short170);
-            writer->writeBool(290, nurbs->cvHullDisplay);
+            writer->writeInt16(290, nurbs->cvHullDisplay ? 1 : 0);
             writer->writeDouble(10, nurbs->uvec1.x);
             writer->writeDouble(20, nurbs->uvec1.y);
             writer->writeDouble(30, nurbs->uvec1.z);
@@ -7683,94 +6837,29 @@ bool dxfRW::writeSurface(DRW_Surface *ent){
 
 bool dxfRW::writeModelerGeometry(DRW_ModelerGeometry *ent) {
     if (version <= DRW::AC1009)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("3DSOLID/REGION/BODY");
     if (!preflightEntity(ent))
         return false;
-    const bool writeAc1027Shell = version >= DRW::AC1027;
-    if ((!writeAc1027Shell
-         && (ent->m_hasDxfModelerFlag || ent->m_hasDxfModelerUid))
-        || (ent->m_hasDxfModelerUid
-            && !isSafeDxfRecordText(ent->m_dxfModelerUid)))
-        return rejectUnsupportedDxfWrite();
-    const bool writeAc1015SatV1 = version == DRW::AC1015
-        && hasQualifiedAc1015SatV1Payload(*ent);
-    const bool writeAc1027Sab = version == DRW::AC1027
-        && hasQualifiedAc1027AcdsRecord(*ent, m_rawDxfSections);
-    DRW_DBG("dxfRW::writeModelerGeometry AC1027 ACDSDATA SAB qualified: ");
-    DRW_DBG(writeAc1027Sab);
-    DRW_DBG("\n");
-    DRW_DBG("dxfRW::writeModelerGeometry AC1015 SAT v1 qualified: ");
-    DRW_DBG(writeAc1015SatV1);
-    DRW_DBG(" payload bytes: ");
-    DRW_DBG(ent->m_dwgAcisPayload.size());
-    DRW_DBG(" modeler version: ");
-    DRW_DBG(ent->m_modelerVersion);
-    DRW_DBG(" empty: ");
-    DRW_DBG(ent->m_isEmpty);
-    DRW_DBG(" has modeler data: ");
-    DRW_DBG(ent->m_hasModelerData);
-    DRW_DBG(" source version: ");
-    DRW_DBG(static_cast<int>(ent->m_dwgSourceVersion));
-    DRW_DBG(" object size: ");
-    DRW_DBG(ent->m_objectSize);
-    DRW_DBG(" retained raw frame bytes: ");
-    DRW_DBG(ent->m_rawBytes.size());
-    DRW_DBG(" ranges: ");
-    DRW_DBG(ent->m_payloadRanges.size());
-    DRW_DBG(" raw bytes: ");
-    DRW_DBG(ent->m_rawBytes.size());
-    DRW_DBG(" dxf chunks: ");
-    DRW_DBG(ent->m_dxfPayloadChunks.size());
-    DRW_DBG(" data-storage record: ");
-    DRW_DBG(ent->hasDataStorageRecord);
-    DRW_DBG(" unknown bit: ");
-    DRW_DBG(ent->m_modelerDataUnknownBit);
-    DRW_DBG("\n");
-    const bool hasUnqualifiedDwgPayload = !writeAc1015SatV1
-        && !writeAc1027Sab
-        && (ent->m_bodyBitSize != 0
-        || ent->m_objectSize != 0 || ent->m_hasModelerData
-        || ent->m_modelerDataUnknownBit || !ent->m_payloadRanges.empty()
-        || !ent->m_dwgAcisPayload.empty()
-        || ent->hasDataStorageBinaryData() || ent->hasDataStorageRecord
-        || !ent->dataStorageData.empty());
-    if (hasUnqualifiedDwgPayload
-        || (!writeAc1015SatV1 && !writeAc1027Sab
-            && !ent->m_rawBytes.empty()
-            && (version > DRW::AC1024
-                || !hasDxfTextPayloadChunks(ent->m_rawBytes,
-                                            ent->m_dxfPayloadChunks))))
-        return rejectUnsupportedDxfWrite();
 
     const char *recordName = modelerGeometryDxfName(ent->eType);
     const char *subclassName = modelerGeometryDxfSubclass(ent->eType);
     if (recordName == nullptr || subclassName == nullptr)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("3DSOLID/REGION/BODY");
 
     EntityRecordScope scope(*this, ent);
     writer->writeString(0, recordName);
     if (!writeEntity(ent))
         return false;
     writer->writeString(100, "AcDbModelerGeometry");
-    if (writeAc1027Shell) {
-        if (ent->m_hasDxfModelerFlag)
-            writer->writeBool(290, ent->m_dxfModelerFlag);
-        if (ent->m_hasDxfModelerUid)
-            writer->writeUtf8String(2, ent->m_dxfModelerUid);
-    }
     writer->writeString(100, subclassName);
-    if (!writeAc1027Shell)
-        writer->writeInt16(70, ent->m_modelerVersion);
+    writer->writeInt16(70, ent->m_modelerVersion);
     if (ent->m_historyHandle != 0)
-        writer->writeString(350,
-                            toHexStr(remapObjectHandle(ent->m_historyHandle)));
-    if (writeAc1015SatV1) {
-        if (!writeDxfSatV1Text(writer.get(), ent->m_dwgAcisPayload))
-            return failDxfWrite();
-    } else if (!writeAc1027Sab && !ent->m_rawBytes.empty()) {
-        if (!writeDxfSatTextPayloadChunks(writer.get(), ent->m_rawBytes,
-                                          ent->m_dxfPayloadChunks))
-            return failDxfWrite();
+        writer->writeString(350, toHexStr(ent->m_historyHandle));
+    if (!ent->m_rawBytes.empty()) {
+        if (version <= DRW::AC1018 && isTextAcisPayload(ent->m_rawBytes))
+            writeDxfTextChunks(writer.get(), ent->m_rawBytes);
+        else
+            writeDxfBinaryChunks(writer.get(), ent->m_rawBytes);
     }
     if (!ent->extData.empty() && !writeExtData(ent->extData))
         return false;
@@ -7796,16 +6885,17 @@ bool dxfRW::writeBlockRecord(
         m_writeError = true;
         return false;
     }
-    if (version <= DRW::AC1014 && !insertHandles.empty()) {
-        m_writeError = true;
-        return false;
-    }
-    if (insertHandles.size() > DRW::kMaxDxfBlockRecordInsertHandles) {
+    // R14 and older have no insert back-references (331) on a BLOCK_RECORD;
+    // they are derived from the INSERTs, so nothing is lost without them.
+    const std::vector<std::uint32_t> noInsertHandles;
+    const std::vector<std::uint32_t> &writtenInsertHandles =
+        version <= DRW::AC1014 ? noInsertHandles : insertHandles;
+    if (writtenInsertHandles.size() > DRW::kMaxDxfBlockRecordInsertHandles) {
         m_writeError = true;
         return false;
     }
     std::set<std::uint32_t> uniqueInsertHandles;
-    for (const std::uint32_t insertHandle : insertHandles) {
+    for (const std::uint32_t insertHandle : writtenInsertHandles) {
         if (insertHandle == DRW::NoHandle
             || !uniqueInsertHandles.insert(insertHandle).second) {
             m_writeError = true;
@@ -7829,8 +6919,8 @@ bool dxfRW::writeBlockRecord(
                                             endBlockHandle)) {
                 throw std::overflow_error("DXF block handle range exhausted");
             }
-            m_handleAllocator->reserve(blockHandle);  // BLOCK
-            m_handleAllocator->reserve(endBlockHandle);  // ENDBLK
+            m_handleAllocator.reserve(blockHandle);  // BLOCK
+            m_handleAllocator.reserve(endBlockHandle);  // ENDBLK
         } catch (...) {
             m_writeError = true;
             return false;
@@ -7838,10 +6928,9 @@ bool dxfRW::writeBlockRecord(
         record.name = std::move(name);
         record.insUnits = insUnits;
         record.previewData = previewData;
-        record.insertHandles = insertHandles;
+        record.insertHandles = writtenInsertHandles;
 
         if (m_collectingBlockRecords) {
-            const std::uint32_t recordHandle = record.handle;
             const std::size_t mutationCheckpoint = m_dxfWriteMutations.size();
             try {
                 if (m_recordStateScopeDepth != 0) {
@@ -7859,7 +6948,7 @@ bool dxfRW::writeBlockRecord(
             } catch (...) {
                 blockMap.erase(key);
                 if (m_pendingBlockRecords.size() > 0
-                    && m_pendingBlockRecords.back().handle == recordHandle)
+                    && m_pendingBlockRecords.back().handle == record.handle)
                     m_pendingBlockRecords.pop_back();
                 m_dxfWriteMutations.resize(mutationCheckpoint);
                 m_writeError = true;
@@ -8032,6 +7121,22 @@ bool dxfRW::writeTables() {
         return !hasWriteFailure();
     };
 
+    // VPORT records may refer to named UCS table records, so emit UCS first.
+    writer->writeString(0, "TABLE");
+    writer->writeString(2, "UCS");
+    if (version > DRW::AC1009) {
+        writer->writeString(5, "7");
+        if (version > DRW::AC1014)
+            writer->writeString(330, "0");
+        writer->writeString(100, "AcDbSymbolTable");
+    }
+    writer->writeInt16(70, 0);
+    if (hasWriteFailure())
+        return false;
+    iface->writeUCSs();
+    if (hasWriteFailure() || !writeEndTable())
+        return false;
+
     writer->writeString(0, "TABLE");
     writer->writeString(2, "VPORT");
     if (version > DRW::AC1009) {
@@ -8059,44 +7164,37 @@ bool dxfRW::writeTables() {
         return false;
     if (!writeEndTable())
         return false;
-/*** LTYPE ***/
-    std::map<std::string, const DRW_LType*> mandatoryLinetypes;
-    const auto mandatoryHandle = [](const std::string& name) {
-        const std::string key = dxfSymbolNameKey(name);
-        if (key == "BYBLOCK")
-            return 0x14u;
-        if (key == "BYLAYER")
-            return 0x15u;
-        if (key == "CONTINUOUS")
-            return 0x16u;
-        return 0u;
-    };
-    for (const DRW_LType& lineType : m_canonicalLineTypeMetadata) {
-        const std::uint32_t fixedHandle = mandatoryHandle(lineType.name);
-        if (fixedHandle == 0)
-            continue;
-        const std::string key = dxfSymbolNameKey(lineType.name);
-        if (!mandatoryLinetypes.emplace(key, &lineType).second
-            || (lineType.handle != 0
-                && !bindSourceEntityHandle(lineType.handle, fixedHandle))) {
-            m_writeError = true;
-            return false;
-        }
+/*** STYLE ***/
+    writer->writeString(0, "TABLE");
+    writer->writeString(2, "STYLE");
+    if (version > DRW::AC1009) {
+        writer->writeString(5, "3");
+        if (version > DRW::AC1014)
+            writer->writeString(330, "0");
+        writer->writeString(100, "AcDbSymbolTable");
     }
-    const auto writeMandatoryMetadata = [this, &mandatoryLinetypes](
-        const char* name) {
-        const auto found = mandatoryLinetypes.find(name);
-        if (found == mandatoryLinetypes.end())
-            return true;
-        const DRW_LType& lineType = *found->second;
-        return writeTableEntryAppData(lineType)
-            && (lineType.extData.empty() || writeExtData(lineType.extData));
-    };
+    writer->writeInt16(70, 3);
+    if (hasWriteFailure())
+        return false;
+    dimstyleStd = false;
+    iface->writeTextstyles();
+    if (hasWriteFailure())
+        return false;
+    if (!dimstyleStd) {
+        DRW_Textstyle tsty;
+        tsty.name = "Standard";
+        if (!writeTextstyle(&tsty))
+            return false;
+    }
+    if (hasWriteFailure() || !writeEndTable())
+        return false;
+
+/*** LTYPE ***/
     writer->writeString(0, "TABLE");
     writer->writeString(2, "LTYPE");
     if (version > DRW::AC1009) {
         writer->writeString(5, "5");
-        if (version >= DRW::AC1014) {
+        if (version > DRW::AC1014) {
             writer->writeString(330, "0");
         }
         writer->writeString(100, "AcDbSymbolTable");
@@ -8106,7 +7204,7 @@ bool dxfRW::writeTables() {
     writer->writeString(0, "LTYPE");
     if (version > DRW::AC1009) {
         writer->writeString(5, "14");
-        if (version >= DRW::AC1014) {
+        if (version > DRW::AC1014) {
             writer->writeString(330, "5");
         }
         writer->writeString(100, "AcDbSymbolTableRecord");
@@ -8119,13 +7217,11 @@ bool dxfRW::writeTables() {
     writer->writeInt16(72, 65);
     writer->writeInt16(73, 0);
     writer->writeDouble(40, 0.0);
-    if (!writeMandatoryMetadata("BYBLOCK"))
-        return false;
 
     writer->writeString(0, "LTYPE");
     if (version > DRW::AC1009) {
         writer->writeString(5, "15");
-        if (version >= DRW::AC1014) {
+        if (version > DRW::AC1014) {
             writer->writeString(330, "5");
 }
         writer->writeString(100, "AcDbSymbolTableRecord");
@@ -8138,13 +7234,11 @@ bool dxfRW::writeTables() {
     writer->writeInt16(72, 65);
     writer->writeInt16(73, 0);
     writer->writeDouble(40, 0.0);
-    if (!writeMandatoryMetadata("BYLAYER"))
-        return false;
 
     writer->writeString(0, "LTYPE");
     if (version > DRW::AC1009) {
         writer->writeString(5, "16");
-        if (version >= DRW::AC1014) {
+        if (version > DRW::AC1014) {
             writer->writeString(330, "5");
         }
         writer->writeString(100, "AcDbSymbolTableRecord");
@@ -8158,8 +7252,6 @@ bool dxfRW::writeTables() {
     writer->writeInt16(72, 65);
     writer->writeInt16(73, 0);
     writer->writeDouble(40, 0.0);
-    if (!writeMandatoryMetadata("CONTINUOUS"))
-        return false;
 //Application linetypes
     if (hasWriteFailure())
         return false;
@@ -8195,34 +7287,6 @@ bool dxfRW::writeTables() {
         return false;
     if (!writeEndTable())
         return false;
-/*** STYLE ***/
-    writer->writeString(0, "TABLE");
-    writer->writeString(2, "STYLE");
-    if (version > DRW::AC1009) {
-        writer->writeString(5, "3");
-        if (version > DRW::AC1014) {
-            writer->writeString(330, "0");
-}
-        writer->writeString(100, "AcDbSymbolTable");
-}
-    writer->writeInt16(70, 3); //end table def
-    if (hasWriteFailure())
-        return false;
-    dimstyleStd =false;
-    iface->writeTextstyles();
-    if (hasWriteFailure())
-        return false;
-    if (!dimstyleStd) {
-        DRW_Textstyle tsty;
-        tsty.name = "Standard";
-        if (!writeTextstyle(&tsty))
-            return false;
-    }
-    if (hasWriteFailure())
-        return false;
-    if (!writeEndTable())
-        return false;
-
     writer->writeString(0, "TABLE");
     writer->writeString(2, "VIEW");
     if (version > DRW::AC1009) {
@@ -8236,24 +7300,6 @@ bool dxfRW::writeTables() {
     if (hasWriteFailure())
         return false;
     iface->writeViews();
-    if (hasWriteFailure())
-        return false;
-    if (!writeEndTable())
-        return false;
-
-    writer->writeString(0, "TABLE");
-    writer->writeString(2, "UCS");
-    if (version > DRW::AC1009) {
-        writer->writeString(5, "7");
-        if (version > DRW::AC1014) {
-            writer->writeString(330, "0");
-        }
-        writer->writeString(100, "AcDbSymbolTable");
-    }
-    writer->writeInt16(70, 0);
-    if (hasWriteFailure())
-        return false;
-    iface->writeUCSs();
     if (hasWriteFailure())
         return false;
     if (!writeEndTable())
@@ -8509,10 +7555,16 @@ bool dxfRW::writeObjects() {
             imgDictH = toHexStr(imageDictionaryHandle);
         }
         groupHandles.reserve(m_groups.size());
-        for (std::size_t i = 0; i < m_groups.size(); ++i) {
-            std::uint32_t groupHandle = 0;
-            if (!allocateDxfHandle(groupHandle))
-                return false;
+        std::set<std::uint32_t> keptGroupHandles;
+        for (const DRW_Group &group : m_groups) {
+            // A reserved source handle is kept: the members' reactors, written
+            // with the entities, already name it.
+            auto groupHandle = static_cast<std::uint32_t>(group.handle);
+            if (groupHandle == 0 || !m_handleAllocator.isExplicitlyReserved(groupHandle)
+                || !keptGroupHandles.insert(groupHandle).second) {
+                if (!allocateDxfHandle(groupHandle))
+                    return false;
+            }
             groupHandles.push_back(groupHandle);
         }
     } catch (...) {
@@ -8538,7 +7590,7 @@ bool dxfRW::writeObjects() {
     //each handle matches the verbatim code-5 of a dictionary re-emitted later in
     //this OBJECTS section. ACAD_GROUP / root / C-D collisions are excluded there.
     for (const std::pair<std::string, std::string> &entry : m_rootDictEntries) {
-        writer->writeUtf8String(3, entry.first);
+        writer->writeString(3, entry.first);
         writer->writeString(350, entry.second);
     }
     //F3: mint a fresh code-5 handle for each GROUP BEFORE the ACAD_GROUP D dict
@@ -8581,7 +7633,7 @@ bool dxfRW::writeObjects() {
             f1 = imageDef.at(i)->name.find_last_of("/\\");
             f2 =imageDef.at(i)->name.find_last_of('.');
             ++f1;
-            writer->writeUtf8String(3, imageDef.at(i)->name.substr(f1,f2-f1));
+            writer->writeString(3, imageDef.at(i)->name.substr(f1,f2-f1));
             writer->writeString(350, toHexStr(imageDef.at(i)->handle) );
         }
     }
@@ -8799,39 +7851,36 @@ bool dxfRW::writeExtData(const std::vector<DRW_Variant*> &ed){
                 case 1000:
                 case 1001:
                 case 1002:
-                case 1003: {
+                case 1003:
+                case 1005: {
                     const int cc = (*it)->code();
                     if ((*it)->type() != DRW_Variant::STRING
                         || (*it)->content.s == nullptr) {
                         recordResult(false);
                         break;
                     }
+                    const std::string &value = *(*it)->content.s;
+                    if (cc == 1005 && m_referenceResolver) {
+                        // A handle follows the object it names; one naming
+                        // an object left out becomes the null handle.
+                        std::uint32_t handle = 0;
+                        const auto parsed = std::from_chars(
+                            value.data(), value.data() + value.size(),
+                            handle, 16);
+                        if (parsed.ec == std::errc{}
+                            && parsed.ptr == value.data() + value.size()
+                            && handle != 0) {
+                            recordResult(writer->writeUtf8String(
+                                cc, toHexStr(m_referenceResolver(handle))));
+                            break;
+                        }
+                    }
+                    // ASCII DXF cannot hold a line break inside a value:
+                    // write control characters as caret codes (^J, ^M, ...).
                     recordResult(writer->writeUtf8String(
-                        cc, *(*it)->content.s));
-                    break;
-                }
-                case 1005: {
-                    if ((*it)->type() != DRW_Variant::STRING
-                        || (*it)->content.s == nullptr) {
-                        recordResult(false);
-                        break;
-                    }
-                    const std::string& text = *(*it)->content.s;
-                    std::uint64_t sourceHandle = 0;
-                    const char* begin = text.data();
-                    const char* end = begin + text.size();
-                    const auto parsed = std::from_chars(
-                        begin, end, sourceHandle, 16);
-                    if (parsed.ec != std::errc{} || parsed.ptr != end
-                        || sourceHandle
-                            > std::numeric_limits<std::uint32_t>::max()) {
-                        recordResult(false);
-                        break;
-                    }
-                    const std::string outputHandle = toHexStr(
-                        remapObjectHandle(
-                            static_cast<std::uint32_t>(sourceHandle)));
-                    recordResult(writer->writeUtf8String(1005, outputHandle));
+                        cc, cc == 1000 && !binFile
+                                ? dxfCaretEncodedControls(value)
+                                : value));
                     break;
                 }
                 case 1004:
@@ -9006,12 +8055,9 @@ bool dxfRW::processDxf() {
 
                     if (!processed) {
                         DRW_DBG("  failed\n");
-                        if (failDxfReadBudget())
-                            return false;
                         // Keep the specific section error (for example
-                        // BAD_READ_TABLES from a malformed table entry)
-                        // instead of replacing it with the generic section
-                        // failure.
+                        // BAD_VERSION from an invalid $ACADVER) instead of
+                        // replacing it with the generic section failure.
                         return error == DRW::BAD_NONE
                             ? setError(DRW::BAD_READ_SECTION)
                             : false;
@@ -9027,9 +8073,6 @@ bool dxfRW::processDxf() {
                 break;
         }
     }
-
-    if (failDxfReadBudget())
-        return false;
 
     if (0 == code && "EOF" == reader->getString()) {
         // in case the final EOF has no newline we end up here!
@@ -9063,11 +8106,8 @@ bool dxfRW::processRawDxfSection(const std::string& sectionName) {
         }
 
         DRW_RawDxfObject group;
-        if (!captureRawGroup(group, code, /*validateHandles=*/true)) {
-            recordInvalidRawHandleDiagnostic();
-            return setError(DRW::BAD_CODE_PARSED);
-        }
-        if (group.groups.empty()
+        if (!captureRawGroup(group, code, /*validateHandles=*/true)
+            || group.groups.empty()
             || !updateRawDxfApplicationDepth(group.groups.back(),
                                                applicationDepth))
             return setError(DRW::BAD_CODE_PARSED);
@@ -9078,7 +8118,6 @@ bool dxfRW::processRawDxfSection(const std::string& sectionName) {
             return setError(DRW::BAD_CODE_PARSED);
         }
     }
-    recordInvalidRawHandleDiagnostic();
     return setError(DRW::BAD_READ_SECTION);
 }
 
@@ -9103,12 +8142,9 @@ bool dxfRW::processHeader() {
         }
 
         if (!header.parseCode(code, reader)) {
-            // An unrecognised $ACADVER no longer fails here, so a failure at
-            // this point is a malformed record rather than a version problem
-            // and must not be reported as BAD_VERSION: the source version is
-            // UNKNOWNV for every such file, and classifying on it would label
-            // any unrelated header parse failure a version failure.
-            return setError(DRW::BAD_CODE_PARSED);
+            return setError(reader->getSourceVersion() == DRW::UNKNOWNV
+                                ? DRW::BAD_VERSION
+                                : DRW::BAD_CODE_PARSED);
         }
     }
     return setError(DRW::BAD_READ_HEADER);
@@ -9207,7 +8243,7 @@ bool dxfRW::processClasses() {
                 return setError(DRW::BAD_CODE_PARSED);
             hasProxyFlag = true;
             cls.proxyFlag = reader->getInt32();
-            // LibreDWG sets the upper 16 bits even though this is a 16-bit mask.
+            // A 16-bit mask; LibreDWG sets the upper 16 bits.
             if ((static_cast<std::uint32_t>(cls.proxyFlag) >> 16) == 0xFFFFu)
                 cls.proxyFlag &= 0xFFFF;
             if (cls.proxyFlag < 0)
@@ -9320,15 +8356,14 @@ bool dxfRW::processBlockRecord() {
     DRW_DBG("dxfRW::processBlockRecord\n");
     int code = 0;
     bool reading = false;
+    bool hasName = false;
     bool readingBlkRefs = false;
     int ignoredApplicationDepth = 0;
     std::uint32_t handle = DRW::NoHandle;
     DRW_ParsingContext::BlockRecordInfo record;
-    DRW_Block_Record publicRecord;
     std::unordered_set<std::uint32_t> recordInsertHandles;
     std::unordered_map<std::uint32_t, DRW_ParsingContext::BlockRecordInfo>
         pendingBlockRecords;
-    std::vector<DRW_Block_Record> pendingPublicBlockRecords;
 
     auto finishRecord = [&]() -> bool {
         if (!reading)
@@ -9336,7 +8371,8 @@ bool dxfRW::processBlockRecord() {
         if (readingBlkRefs || ignoredApplicationDepth != 0)
             return false;
         const DRW::Version sourceVersion = reader->getSourceVersion();
-        if (record.name.empty()
+        // Older LibreCAD saves can contain unused, explicitly unnamed blocks.
+        if (!hasName
             || (sourceVersion != DRW::UNKNOWNV
                 && sourceVersion > DRW::AC1009
                 && handle == DRW::NoHandle))
@@ -9346,19 +8382,6 @@ bool dxfRW::processBlockRecord() {
             if (!inserted.second)
                 return false;
         }
-        // Keep the full table entry, including XDATA, available to consumers
-        // without folding it into the BLOCK entity.  The latter is a distinct
-        // DXF record and must retain its own entity-level metadata.
-        publicRecord.name = record.name;
-        publicRecord.handle = handle;
-        publicRecord.insUnits = record.insUnits;
-        publicRecord.flags = record.insUnits;
-        publicRecord.canExplode = record.canExplode;
-        publicRecord.blockScaling = record.blockScaling;
-        publicRecord.layoutHandle = record.layoutHandle;
-        publicRecord.previewData = record.previewData;
-        publicRecord.insertHandles = record.insertHandles;
-        pendingPublicBlockRecords.push_back(std::move(publicRecord));
         return true;
     };
     const auto publishBlockRecords = [&]() -> bool {
@@ -9369,8 +8392,6 @@ bool dxfRW::processBlockRecord() {
         }
         for (const auto &entry : pendingBlockRecords)
             m_readingContext.blockRecordMap.emplace(entry.first, entry.second);
-        for (const DRW_Block_Record &entry : pendingPublicBlockRecords)
-            iface->addBlockRecord(entry);
         return true;
     };
 
@@ -9386,8 +8407,8 @@ bool dxfRW::processBlockRecord() {
                 readingBlkRefs = false;
                 ignoredApplicationDepth = 0;
                 handle = DRW::NoHandle;
+                hasName = false;
                 record = DRW_ParsingContext::BlockRecordInfo{};
-                publicRecord.reset();
                 recordInsertHandles.clear();
             } else if (dxfKeywordEquals(sectionstr, "ENDTAB")) {
                 if (!publishBlockRecords())
@@ -9440,46 +8461,36 @@ bool dxfRW::processBlockRecord() {
                 {
                     const std::uint32_t insertHandle =
                         reader->getHandleString();
+                    // BricsCAD writes null references in {BLKREFS.
                     if (insertHandle == DRW::NoHandle)
                         break;
                     if (!recordInsertHandles.insert(insertHandle).second)
                         return setError(DRW::BAD_CODE_PARSED);
                     record.insertHandles.push_back(insertHandle);
-                    publicRecord.insertHandles.push_back(insertHandle);
                 }
                 break;
             case 340:
                 if (!reader->isValidHandleString())
                     return setError(DRW::BAD_CODE_PARSED);
                 record.layoutHandle = reader->getHandleString();
-                publicRecord.layoutHandle = record.layoutHandle;
-                break;
-            case 330:
-                if (!reader->isValidHandleString())
-                    return setError(DRW::BAD_CODE_PARSED);
-                publicRecord.parentHandle = reader->getHandleString();
                 break;
             case 2:
+                hasName = true;
                 record.name = reader->getUtf8String();
-                publicRecord.name = record.name;
                 break;
             case 5:
                 if (!reader->isValidHandleString())
                     return setError(DRW::BAD_CODE_PARSED);
                 handle = reader->getHandleString();
-                publicRecord.handle = handle;
                 break;
             case 70:
                 record.insUnits = reader->getInt32();
-                publicRecord.insUnits = record.insUnits;
-                publicRecord.flags = record.insUnits;
                 break;
             case 280: {
                 const std::int32_t canExplode = reader->getInt32();
                 if (canExplode < 0 || canExplode > 1)
                     return setError(DRW::BAD_CODE_PARSED);
                 record.canExplode = canExplode != 0;
-                publicRecord.canExplode = record.canExplode;
                 break;
             }
             case 281: {
@@ -9487,41 +8498,10 @@ bool dxfRW::processBlockRecord() {
                 if (blockScaling < 0 || blockScaling > 1)
                     return setError(DRW::BAD_CODE_PARSED);
                 record.blockScaling = static_cast<std::uint8_t>(blockScaling);
-                publicRecord.blockScaling = record.blockScaling;
                 break;
             }
-            case 310: {
-                const std::string chunk = reader->getString();
-                if (!appendDxfHexChunk(chunk, record.previewData))
-                    return setError(DRW::BAD_CODE_PARSED);
-                if (!appendDxfHexChunk(chunk, publicRecord.previewData))
-                    return setError(DRW::BAD_CODE_PARSED);
-                break;
-            }
-            case 1000:
-            case 1001:
-            case 1002:
-            case 1003:
-            case 1004:
-            case 1005:
-            case 1010:
-            case 1011:
-            case 1012:
-            case 1013:
-            case 1020:
-            case 1021:
-            case 1022:
-            case 1023:
-            case 1030:
-            case 1031:
-            case 1032:
-            case 1033:
-            case 1040:
-            case 1041:
-            case 1042:
-            case 1070:
-            case 1071:
-                if (!publicRecord.parseCode(code, reader))
+            case 310:
+                if (!appendDxfHexChunk(reader->getString(), record.previewData))
                     return setError(DRW::BAD_CODE_PARSED);
                 break;
             default:
@@ -9649,9 +8629,7 @@ bool dxfRW::processDimStyle() {
     DRW_DBG("dxfRW::processDimStyle");
     struct DimstyleNameScope {
         dxfReader& reader;
-        explicit DimstyleNameScope(dxfReader& r) : reader(r) {
-            reader.setAllowDimstyleNames(true);
-        }
+        explicit DimstyleNameScope(dxfReader& r) : reader(r) { reader.setAllowDimstyleNames(true); }
         ~DimstyleNameScope() { reader.setAllowDimstyleNames(false); }
     } dimstyleNames(*reader);
     int code;
@@ -9715,6 +8693,8 @@ bool dxfRW::processTextStyle(){
     std::vector<DRW_Textstyle> pendingTextStyles;
     std::set<std::uint32_t> seenHandles;
     const auto publishTextStyle = [&]() -> bool {
+        // A shape file (flag 1), such as the ltypeshp.shx AutoCAD adds for
+        // complex linetypes, is a STYLE record without a name.
         const bool shapeFile = (TxtSty.flags & 0x01) != 0;
         if (!dxfTableEntryComplete(TxtSty, reader->getSourceVersion(), shapeFile)
             || !TxtSty.validateDxf())
@@ -10076,6 +9056,8 @@ bool dxfRW::processBlock() {
                 || (value >= 1040 && value <= 1042)
                 || value == 1070 || value == 1071;
         };
+        // ENDBLK is an entity: AutoCAD, dxflib and others write common entity
+        // codes on it, such as 67 on the Paper_Space footer.
         const auto isCommonEntityCode = [](int value) {
             return value == 6 || value == 48 || value == 60 || value == 62
                 || value == 67 || value == 284 || value == 347 || value == 360
@@ -10148,8 +9130,11 @@ bool dxfRW::processBlock() {
             const DRW::Version sourceVersion = reader->getSourceVersion();
             const bool requiresHandle =
                 sourceVersion != DRW::UNKNOWNV && sourceVersion > DRW::AC1009;
-            // ENDBLK needs an owner when BLOCK carries a BLOCK_RECORD owner,
-            // but legacy writers may use a different (model-space) owner.
+            // Minimal modern BLOCK fixtures may omit the optional-looking
+            // owner pair entirely. Once BLOCK carries a BLOCK_RECORD owner,
+            // however, ENDBLK must carry an owner as well. It need not be the
+            // same one: LibreCAD 2.2 wrote the Model_Space owner on the
+            // Paper_Space ENDBLK (issue #2851), and the BLOCK owner governs.
             const bool requiresOwner = reader->hasSourceVersion()
                 && sourceVersion > DRW::AC1014
                 && block.parentHandle != DRW::NoHandle;
@@ -10173,10 +9158,8 @@ bool dxfRW::processBlock() {
             const bool requiresHandle =
                 reader->getSourceVersion() != DRW::UNKNOWNV
                 && reader->getSourceVersion() > DRW::AC1009;
-            if (requiresHandle && (!hasHandle
-                                    || block.handle == DRW::NoHandle)) {
+            if (requiresHandle && (!hasHandle || block.handle == DRW::NoHandle))
                 return setError(DRW::BAD_READ_BLOCKS);
-            }
             if (!hasName)
                 block.name.clear();
             if (block.handle != DRW::NoHandle
@@ -10195,13 +9178,15 @@ bool dxfRW::processBlock() {
                 block.previewData =
                     m_readingContext.resolveBlockRecordPreview(block.parentHandle);
             }
+            // A BLOCK without a name takes its BLOCK_RECORD name, found above.
+            // Without one no INSERT can refer to it, so it is read and dropped.
+            const bool dropBlock = block.name.empty();
             if (block.handle != DRW::NoHandle && !block.name.empty()) {
                 stagedBlockRecord.name = block.name;
                 stagedBlockRecord.insUnits = block.insUnits;
                 stagedBlockRecord.previewData = block.previewData;
                 hasStagedBlockRecord = true;
             }
-            const bool dropBlock = block.name.empty();
             if (!dropBlock) {
                 iface->addBlock(block);
                 blockPublished = true;
@@ -10289,23 +9274,6 @@ bool dxfRW::processEntities(bool isblock) {
                 return true;
             return setError(DRW::BAD_READ_ENTITIES);
         }
-
-        class SemanticStringScope final {
-        public:
-            explicit SemanticStringScope(dxfReader* value) : reader(value) {
-                if (reader != nullptr)
-                    reader->setSemanticStringMode(true);
-            }
-            ~SemanticStringScope() {
-                if (reader != nullptr)
-                    reader->setSemanticStringMode(false);
-            }
-            SemanticStringScope(const SemanticStringScope&) = delete;
-            SemanticStringScope& operator=(const SemanticStringScope&) = delete;
-
-        private:
-            dxfReader* reader;
-        } semanticStrings(reader.get());
 
         bool processed {false};
         if (dxfKeywordEquals(nextentity, "POINT")) {
@@ -10417,18 +9385,15 @@ bool dxfRW::processEntities(bool isblock) {
         } else if (dxfKeywordEquals(nextentity, "TOLERANCE")) {
             processed = processTolerance();
         } else if (dxfKeywordEquals(nextentity, "ACAD_PROXY_ENTITY")) {
-            reader->setSemanticStringMode(false);
             processed = processProxyEntity();
         } else {
             // Slice A4: capture an unmodeled entity verbatim rather than dropping it.
-            reader->setSemanticStringMode(false);
             processed = processRawEntity();
         }
-        if (!processed) {
+        if (!processed)
             return error == DRW::BAD_NONE
                 ? setError(DRW::BAD_READ_ENTITIES)
                 : false;
-        }
 
         const DxfEntityBoundary nextBoundary = classifyEntityBoundary();
         if (nextBoundary == DxfEntityBoundary::Error)
@@ -10461,13 +9426,10 @@ bool dxfRW::processEllipse() {
             if (!acceptEntityCallbackBoundary())
                 return setError(DRW::BAD_READ_ENTITIES);
             if (!hasCenterX || !hasCenterY || !hasMajorAxisX
-                || !hasMajorAxisY || !hasRatio
-                || !isValidDxfEllipseGeometry(ellipse))
+                || !hasMajorAxisY || !hasRatio)
                 return setError(DRW::BAD_CODE_PARSED);
-            // DXF ELLIPSE center and major-axis vector are already WCS values.
-            // Unlike CIRCLE/ARC, its extrusion code supplies the plane normal;
-            // applying the OCS-to-WCS helper here would rotate valid WCS data
-            // a second time (notably in the legacy ext=true consumer path).
+            if (applyExt)
+                ellipse.applyExtrusion();
             iface->addEllipse(ellipse);
             return true;  //found new entity or ENDSEC, terminate
         }
@@ -10587,7 +9549,6 @@ bool dxfRW::processShape() {
     DRW_DBG("dxfRW::processShape\n");
     int code;
     DRW_Shape shape;
-    bool hasStyleName = false;
     bool hasInsertionX = false;
     bool hasInsertionY = false;
     bool hasSize = false;
@@ -10599,7 +9560,10 @@ bool dxfRW::processShape() {
             DRW_DBG(nextentity); DRW_DBG("\n");
             if (!acceptEntityCallbackBoundary())
                 return setError(DRW::BAD_READ_ENTITIES);
-            if (!hasStyleName || !hasInsertionX || !hasInsertionY || !hasSize)
+            // The name (group 2) may be missing or empty: a DWG holds the
+            // number of the shape, not its name, so what converts one without
+            // the shape file has no name to write.
+            if (!hasInsertionX || !hasInsertionY || !hasSize)
                 return setError(DRW::BAD_CODE_PARSED);
             const auto finite = [](const DRW_Coord& point) {
                 return std::isfinite(point.x) && std::isfinite(point.y)
@@ -10618,8 +9582,6 @@ bool dxfRW::processShape() {
             return true;
         }
 
-        if (code == 2)
-            hasStyleName = !reader->getUtf8String().empty();
         hasInsertionX = hasInsertionX || code == 10;
         hasInsertionY = hasInsertionY || code == 20;
         hasSize = hasSize || code == 40;
@@ -10896,10 +9858,6 @@ bool dxfRW::processMLine() {
                 return setError(DRW::BAD_READ_ENTITIES);
             if (!mline.validateDxf())
                 return setError(DRW::BAD_CODE_PARSED);
-            // MLINE group 2 is a semantic style name. The frozen parser
-            // retains its raw getString() call, so normalize once at the
-            // callback boundary using the active DXF code page.
-            mline.styleName = reader->toUtf8String(mline.styleName);
             iface->addMLine(&mline);
             return true;
         }
@@ -11020,8 +9978,7 @@ bool dxfRW::processCircle() {
             DRW_DBG(nextentity); DRW_DBG("\n");
             if (!acceptEntityCallbackBoundary())
                 return setError(DRW::BAD_READ_ENTITIES);
-            if (!hasCenterX || !hasCenterY || !hasRadius
-                || !isValidDxfCircleGeometry(circle))
+            if (!hasCenterX || !hasCenterY || !hasRadius)
                 return setError(DRW::BAD_CODE_PARSED);
             if (applyExt)
                 circle.applyExtrusion();
@@ -11059,8 +10016,7 @@ bool dxfRW::processArc() {
             if (!acceptEntityCallbackBoundary())
                 return setError(DRW::BAD_READ_ENTITIES);
             if (!hasCenterX || !hasCenterY || !hasRadius
-                || !hasStartAngle || !hasEndAngle
-                || !isValidDxfArcGeometry(arc))
+                || !hasStartAngle || !hasEndAngle)
                 return setError(DRW::BAD_CODE_PARSED);
             if (applyExt)
                 arc.applyExtrusion();
@@ -11531,7 +10487,7 @@ bool dxfRW::processGeoPositionMarker() {
                 return setError(DRW::BAD_READ_ENTITIES);
             if (!acceptEntityCallbackBoundary())
                 return setError(DRW::BAD_READ_ENTITIES);
-            if (!validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+            if (!validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             marker.handle = raw.handle;
             marker.parentHandle = raw.parentHandle;
@@ -11570,7 +10526,7 @@ bool dxfRW::processSectionObject() {
             if (section.m_verts.size() > DRW_SectionObject::kMaxVertices
                 || section.m_blVerts.size() > DRW_SectionObject::kMaxVertices)
                 return setError(DRW::BAD_CODE_PARSED);
-            if (!validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+            if (!validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             iface->addSectionObject(section);
             iface->addRawDxfEntity(raw);
@@ -11867,16 +10823,13 @@ bool dxfRW::processSurface() {
     while (reader->readRec(&code)) {
         DRW_DBG(code); DRW_DBG("\n");
         if (0 == code) {
-            if (setEntityBoundary(code) == DxfEntityBoundary::Error) {
+            if (setEntityBoundary(code) == DxfEntityBoundary::Error)
                 return setError(DRW::BAD_READ_ENTITIES);
-            }
             DRW_DBG(nextentity); DRW_DBG("\n");
-            if (!acceptEntityCallbackBoundary()) {
+            if (!acceptEntityCallbackBoundary())
                 return setError(DRW::BAD_READ_ENTITIES);
-            }
-            if (!surf->finalizeDxf()) {
+            if (!surf->finalizeDxf())
                 return setError(DRW::BAD_CODE_PARSED);
-            }
             iface->addSurface(surf.get());
             return true;
         }
@@ -11912,18 +10865,6 @@ bool dxfRW::processModelerGeometry() {
             DRW_DBG(nextentity); DRW_DBG("\n");
             if (!acceptEntityCallbackBoundary())
                 return setError(DRW::BAD_READ_ENTITIES);
-            if (!geom.m_dxfPayloadChunks.empty()
-                && (geom.m_dxfPayloadChunks.back().m_groupCode == 1
-                    || geom.m_dxfPayloadChunks.back().m_groupCode == 3)) {
-                if (geom.m_rawBytes.size()
-                    >= DRW::kMaxDxfBinaryPayloadBytes)
-                    return setError(DRW::BAD_CODE_PARSED);
-                try {
-                    geom.m_rawBytes.push_back('\n');
-                } catch (...) {
-                    return setError(DRW::BAD_CODE_PARSED);
-                }
-            }
             iface->addModelerGeometry(geom);
             return true;
         }
@@ -11979,11 +10920,6 @@ bool dxfRW::processDimension() {
             DRW_DBG(nextentity); DRW_DBG("\n");
             if (!acceptEntityCallbackBoundary())
                 return setError(DRW::BAD_READ_ENTITIES);
-            // DIMENSION group 2 is a semantic block name. The entity parser
-            // is bound by the frozen AC1024 candidate contract and therefore
-            // retains its raw getString() call; normalize at the callback
-            // boundary using the active DXF code page instead.
-            dim.setName(reader->toUtf8String(dim.getName()));
             int type = dim.type & 0x0F;
         switch (type) {
             case 0: {
@@ -12044,9 +10980,6 @@ bool dxfRW::processArcDimension() {
             DRW_DBG(nextentity); DRW_DBG("\n");
             if (!acceptEntityCallbackBoundary())
                 return setError(DRW::BAD_READ_ENTITIES);
-            // See processDimension(): the frozen parser stores group 2 raw,
-            // while the public callback contract carries UTF-8 model text.
-            d.setName(reader->toUtf8String(d.getName()));
             iface->addDimArc(&d);
             return true;
         }
@@ -12071,9 +11004,6 @@ bool dxfRW::processLargeRadialDimension() {
             DRW_DBG(nextentity); DRW_DBG("\n");
             if (!acceptEntityCallbackBoundary())
                 return setError(DRW::BAD_READ_ENTITIES);
-            // See processDimension(): preserve the callback's UTF-8 semantic
-            // string contract without rebinding the frozen parser source.
-            d.setName(reader->toUtf8String(d.getName()));
             iface->addDimRadial(&d);
             return true;
         }
@@ -12114,9 +11044,6 @@ bool dxfRW::processLeader() {
 
 bool dxfRW::processObjects() {
     DRW_DBG("dxfRW::processObjects\n");
-    //"First DICTIONARY in this section" is one of the two tests that identify
-    //the root, so it is scoped to the section, not to the file.
-    m_objectsDictionarySeen = false;
     int code;
     if (!reader->readRec(&code)) {
         return setError(DRW::BAD_READ_OBJECTS); //first record in objects must be 0
@@ -12427,7 +11354,7 @@ bool dxfRW::processAssociativeObject() {
                 || boundary == DxfEntityBoundary::EndBlock) {
                 return setError(DRW::BAD_READ_OBJECTS);
             }
-            if (!validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+            if (!validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             iface->addAssociativeObject(data);
             iface->addRawDxfObject(raw);
@@ -12461,7 +11388,7 @@ bool dxfRW::processDynamicBlockObject() {
                 || boundary == DxfEntityBoundary::EndBlock) {
                 return setError(DRW::BAD_READ_OBJECTS);
             }
-            if (!validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+            if (!validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             data.handle = raw.handle;
             data.parentHandle = raw.parentHandle;
@@ -12491,16 +11418,10 @@ bool dxfRW::processAcShHistoryObject() {
                 || boundary == DxfEntityBoundary::EndBlock) {
                 return setError(DRW::BAD_READ_OBJECTS);
             }
-            if (!validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+            if (!validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             data.handle = raw.handle;
             data.parentHandle = raw.parentHandle;
-            // Retain only the bounded transform/option projection observed in
-            // AcDbShSweepBase. The full DXF object stays in `raw`; an
-            // incomplete projection is diagnostic-only and must not make an
-            // otherwise preservable raw object unreadable.
-            captureAcShExtrusionDxfProjection(raw,
-                                               data.m_extrusionDxfProjection);
             iface->addAcShHistoryObject(data);
             iface->addRawDxfObject(raw);
             return true;
@@ -12527,7 +11448,7 @@ bool dxfRW::processDetailViewStyle() {
             if (!acceptObjectBoundary(code))
                 return setError(DRW::BAD_READ_OBJECTS);
             DRW_DBG(nextentity); DRW_DBG("\n");
-            if (!validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+            if (!validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             iface->addDetailViewStyle(style);
             iface->addRawDxfObject(raw);
@@ -12551,7 +11472,7 @@ bool dxfRW::processSectionViewStyle() {
             if (!acceptObjectBoundary(code))
                 return setError(DRW::BAD_READ_OBJECTS);
             DRW_DBG(nextentity); DRW_DBG("\n");
-            if (!validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+            if (!validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             iface->addSectionViewStyle(style);
             iface->addRawDxfObject(raw);
@@ -12744,13 +11665,13 @@ bool dxfRW::processSortEntsTable() {
             iface->addRawDxfObject(raw);
             return true;
         }
-        const bool sortHandle = data.m_dxfInBody
-            && code == DRW::dxfCode::HANDLE;
-        if (sortHandle
-                ? !(captureRawGroup(raw, code, /*validateHandles=*/true,
-                                    /*selfHandle=*/false)
-                    && data.parseCode(code, reader))
-                : !captureAndParseRawDxfGroup(raw, code, data))
+        // In the body 5 is an entity's sort handle, which is often that
+        // entity's own handle, not this object's.
+        const bool sortHandle = data.m_dxfInBody && code == DRW::dxfCode::HANDLE;
+        if (sortHandle ? !(captureRawGroup(raw, code, /*validateHandles=*/true,
+                                           /*selfHandle=*/false)
+                           && data.parseCode(code, reader))
+                       : !captureAndParseRawDxfGroup(raw, code, data))
             return setError(DRW::BAD_CODE_PARSED);
     }
     return setError(DRW::BAD_READ_OBJECTS);
@@ -13312,45 +12233,14 @@ bool dxfRW::processGeoMapImage() {
     return setError(DRW::BAD_READ_OBJECTS);
 }
 
-namespace {
-
-/// Whether a DICTIONARY just read is the root NamedObjectsDictionary.
-///
-/// The root is regenerated by the writer at its own fixed handle, so routing
-/// the source's copy into the raw net would emit a second one. Everything else
-/// has to be routed, or it is destroyed by any consumer that does not model
-/// dictionaries.
-///
-/// DRW_RawDxfObject::parentHandle cannot answer this on its own. It is
-/// value-initialised to 0 and assigned only when an owner group is read, so
-/// "carried no code 330" and "code 330 named handle 0" are the same value --
-/// and code 330 is optional on a DICTIONARY. R2000-era writers routinely omit
-/// it: of 1840 real DXFs, 284 hold a dictionary with no owner group, and
-/// treating each as the root dropped 1134 DICTIONARY and 283
-/// ACDBDICTIONARYWDFLT records with nothing said.
-///
-/// So ask the two questions that do discriminate. The fixed handles C and D
-/// are what the writer regenerates. And the DXF specification puts the named
-/// object dictionary first in the OBJECTS section, which is what
-/// `firstInObjects` reports -- a dictionary that is neither is somebody's
-/// named dictionary, whatever its owner group says.
-bool isRootDictionary(const DRW_RawDxfObject &raw, bool firstInObjects) {
-    if (raw.handle == 0xCu || raw.handle == 0xDu)
-        return true;
-    return firstInObjects && raw.parentHandle == 0;
-}
-
-}  // namespace
-
 bool dxfRW::processDictionary() {
     DRW_DBG("dxfRW::processDictionary");
     int code;
     DRW_Dictionary dict;
-    // Route non-root named dictionaries through the raw net so they round-trip
-    // DXF->DXF (re-attached to the regenerated root via setRootDictEntries).
-    // The source root is not routed: it is identified by fixed handle C/D or
-    // by being the first regular DICTIONARY with no owner group.  An absent
-    // owner group alone is not enough to classify a record as the root.
+    //Route NON-ROOT named dictionaries through the raw net so they round-trip
+    //DXF->DXF (re-attached to the regenerated root via setRootDictEntries). The
+    //source root dict (330==0) is NOT routed — the codec regenerates it at fixed
+    //handle C; re-emitting it would duplicate the NamedObjectsDictionary.
     DRW_RawDxfObject raw;
     raw.name = nextentity;
     while (reader->readRec(&code)) {
@@ -13362,11 +12252,10 @@ bool dxfRW::processDictionary() {
                 return setError(DRW::BAD_CODE_PARSED);
             DRW_DBG(nextentity); DRW_DBG("\n");
             iface->addDictionary(dict);
-            //Skip only the root — the codec regenerates it, and routing it
-            //would duplicate the NamedObjectsDictionary / ACAD_GROUP dict.
-            const bool first = !m_objectsDictionarySeen;
-            m_objectsDictionarySeen = true;
-            if (!isRootDictionary(raw, first))
+            //Skip the root (330==0) and the fixed root/group handles C/D — the
+            //codec always regenerates those; routing them would duplicate the
+            //NamedObjectsDictionary / ACAD_GROUP dict.
+            if (raw.parentHandle != 0 && raw.handle != 0xCu && raw.handle != 0xDu)
                 iface->addRawDxfObject(raw);
             return true;  //found new entity or ENDSEC, terminate
         }
@@ -13465,18 +12354,19 @@ bool dxfRW::processXRecord() {
         if (code == 0) {
             if (!acceptObjectBoundary(code))
                 return setError(DRW::BAD_READ_OBJECTS);
-            if (!validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+            if (!validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             iface->addXRecord(record);
             iface->addRawDxfObject(raw);
             return true;
         }
 
+        // In the record data every 102 is a value, such as AutoCAD's
+        // DISPLAYNAME or "{ATTRRECORD" ... "ATTRRECORD}".
         const bool dataGroup = code == 102 && record.m_dxfBodySeen;
-        if (dataGroup
-                ? !(captureRawGroup(raw, code, /*validateHandles=*/true)
-                    && record.parseCode(code, reader))
-                : !captureAndParseRawDxfGroup(raw, code, record))
+        if (dataGroup ? !(captureRawGroup(raw, code, /*validateHandles=*/true)
+                          && record.parseCode(code, reader))
+                      : !captureAndParseRawDxfGroup(raw, code, record))
             return setError(DRW::BAD_CODE_PARSED);
     }
     return setError(DRW::BAD_READ_OBJECTS);
@@ -13499,11 +12389,7 @@ bool dxfRW::processDictionaryWithDefault() {
                 return setError(DRW::BAD_CODE_PARSED);
             DRW_DBG(nextentity); DRW_DBG("\n");
             iface->addDictionaryWithDefault(dict);
-            // WDFLT is a separate object kind.  It must not consume the
-            // first-regular-DICTIONARY slot used for owner-less root
-            // detection; otherwise a WDFLT appearing first would make the
-            // actual root look like a named dictionary.
-            if (!isRootDictionary(raw, false))
+            if (raw.parentHandle != 0 && raw.handle != 0xCu && raw.handle != 0xDu)
                 iface->addRawDxfObject(raw);
             return true;  //found new entity or ENDSEC, terminate
         }
@@ -13645,6 +12531,8 @@ bool dxfRW::processField() {
 
     while (reader->readRec(&code)) {
         DRW_DBG(code); DRW_DBG("\n");
+        // R2004 and older write a value without 93 flags or ACVALUE_END; it
+        // ends where the next value, the value string or the record begins.
         if (activeValue != nullptr && !activeHasFlags
             && (code == 0 || code == 6 || code == 7 || code == 9 || code == 98
                 || code == 301)
@@ -13663,7 +12551,7 @@ bool dxfRW::processField() {
                     != field.m_objectHandles.size()
                 || static_cast<std::size_t>(childValueCount)
                     != field.m_childValues.size()
-                || !validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+                || !validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             field.setDwgCommonObjectState(
                 static_cast<std::int32_t>(field.reactorHandles.size()),
@@ -13702,16 +12590,16 @@ bool dxfRW::processField() {
         if (activeValue != nullptr) {
             switch (code) {
             case 1:
-            case 2:
+            case 2: {
+                // 2 chunks join the 1 group in file order, before or after it.
                 if (activeValue->m_dataType != 4)
                     return setError(DRW::BAD_CODE_PARSED);
-                {
-                    UTF8STRING text;
-                    if (activeValue->m_value.type() == DRW_Variant::STRING)
-                        text = activeValue->m_value.c_str();
-                    activeValue->m_value.addString(1, text + reader->getUtf8String());
-                }
+                UTF8STRING text;
+                if (activeValue->m_value.type() == DRW_Variant::STRING)
+                    text = activeValue->m_value.c_str();
+                activeValue->m_value.addString(1, text + reader->getUtf8String());
                 break;
+            }
             case 11:
                 if (activeValue->m_dataType != 16
                     && activeValue->m_dataType != 32)
@@ -13798,6 +12686,7 @@ bool dxfRW::processField() {
 
         switch (code) {
         case 1:   field.m_evaluatorId = reader->getUtf8String(); break;
+        // Chunked 2/3 and 9/301 strings join in file order, either first.
         case 2:
         case 3:   field.m_fieldCode += reader->getUtf8String(); break;
         case 4:   field.m_formatString = reader->getUtf8String(); break;
@@ -13911,7 +12800,7 @@ bool dxfRW::processFieldList() {
                 || !sawCount || list.handle == 0 || fieldCount < 0
                 || static_cast<std::size_t>(fieldCount)
                     != list.m_fieldHandles.size()
-                || !validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+                || !validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             list.setDwgCommonObjectState(
                 static_cast<std::int32_t>(list.reactorHandles.size()),
@@ -13951,6 +12840,7 @@ bool dxfRW::processFieldList() {
                 state = FieldListState::IdSet;
                 continue;
             }
+            // 290 is optional: ezdxf omits it.
             if (sub == "AcDbFieldList" && state == FieldListState::IdSet
                 && sawCount
                 && static_cast<std::size_t>(fieldCount)
@@ -13965,6 +12855,7 @@ bool dxfRW::processFieldList() {
             return setError(DRW::BAD_CODE_PARSED);
 
         if (state == FieldListState::Preamble) {
+            // AutoCAD writes the owner after the reactors group.
             if (sawApplicationData && code != 330)
                 return setError(DRW::BAD_CODE_PARSED);
             switch (code) {
@@ -14112,7 +13003,7 @@ bool dxfRW::processTvDeviceProperties() {
         if (code == 0) {
             if (!acceptObjectBoundary(code))
                 return setError(DRW::BAD_READ_OBJECTS);
-            if (!validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+            if (!validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             data.handle = raw.handle;
             data.parentHandle = raw.parentHandle;
@@ -14181,7 +13072,7 @@ bool dxfRW::processCsacDocumentOptions() {
         if (code == 0) {
             if (!acceptObjectBoundary(code))
                 return setError(DRW::BAD_READ_OBJECTS);
-            if (!validateCapturedRawDxfObject(raw, binFile, reader->classifierProfile()))
+            if (!validateCapturedRawDxfObject(raw, binFile))
                 return setError(DRW::BAD_CODE_PARSED);
             data.handle = raw.handle;
             data.parentHandle = raw.parentHandle;
@@ -14223,20 +13114,40 @@ enum class RawValType { Str, Int16, Int32, Int64, Dbl, Bool };
 //strData STALE, so getString() is wrong for them. The reader's public `type` is
 //ALSO unreliable here: each numeric reader sets `type` then calls readString(&t)
 //which resets it to STRING — hence we classify by code range, not reader->type.
-RawValType classifyDxfCode(int code,
-                           DxfClassifierProfile profile =
-                               DxfClassifierProfile::StandaloneSafe) {
-    switch (dxfValueKindForCode(code, profile)) {
-    case DxfValueKind::Dbl: return RawValType::Dbl;
-    case DxfValueKind::I16: return RawValType::Int16;
-    case DxfValueKind::I32: return RawValType::Int32;
-    case DxfValueKind::I64: return RawValType::Int64;
-    case DxfValueKind::Bln: return RawValType::Bool;
-    case DxfValueKind::Bin:
-    case DxfValueKind::Str:
-    case DxfValueKind::Unknown:
-    default: return RawValType::Str;
-    }
+RawValType classifyDxfCode(int code) {
+    if (code < 10) return RawValType::Str;
+    else if (code < 60) return RawValType::Dbl;
+    else if (code < 80) return RawValType::Int16;
+    else if (code < 90) return RawValType::Str;
+    else if (code < 100) return RawValType::Int32;
+    else if (code < 110) return RawValType::Str;
+    else if (code < 150) return RawValType::Dbl;
+    else if (code < 160) return RawValType::Str;
+    else if (code < 170) return RawValType::Int64;
+    else if (code < 180) return RawValType::Int16;
+    else if (code < 210) return RawValType::Str;
+    else if (code < 260) return RawValType::Dbl;
+    else if (code < 290) return RawValType::Int16;
+    else if (code < 300) return RawValType::Bool;
+    else if (code < 310) return RawValType::Str;
+    else if (code < 320) return RawValType::Str;            // readBinary -> string
+    else if (code < 370) return RawValType::Str;            // incl. 330/340/350/360
+    else if (code < 390) return RawValType::Int16;
+    else if (code < 400) return RawValType::Str;
+    else if (code < 410) return RawValType::Int16;
+    else if (code < 420) return RawValType::Str;
+    else if (code < 430) return RawValType::Int32;
+    else if (code < 440) return RawValType::Str;
+    else if (code < 450) return RawValType::Int32;
+    else if (code < 460) return RawValType::Int32;
+    else if (code < 470) return RawValType::Dbl;
+    else if (code <= 481) return RawValType::Str;
+    else if (code == 1004) return RawValType::Str;
+    else if (code > 998 && code < 1009) return RawValType::Str;
+    else if (code < 1060) return RawValType::Dbl;
+    else if (code < 1071) return RawValType::Int16;
+    else if (code == 1071) return RawValType::Int32;
+    return RawValType::Str;
 }
 
 bool isDxfHandleReferenceCode(int code) {
@@ -14261,19 +13172,6 @@ bool requiresDxfSelfHandle(DRW::Version sourceVersion) {
 
 bool requiresDxfSelfHandle(const dxfReader& reader) {
     return requiresDxfSelfHandle(reader.getSourceVersion());
-}
-
-// Proxy graphics are decoded with a bit layout chosen by the drawing's
-// revision -- DRW_ProxyGraphicDecoder reads two extra fields per polyline from
-// AC1024 on -- so an unrecognised revision is not a strictness question but a
-// layout one, and there is nothing to fall back on.  Decoding UNKNOWNV as if it
-// were pre-AC1024 misaligns the stream and emits the misread bits through the
-// ordinary entity callbacks as real geometry, which is worse than emitting
-// nothing: the caller cannot tell.  The bytes are still delivered verbatim in
-// proxyGraphics and through the raw carrier, so declining to decode loses only
-// the guess.
-bool canDecodeProxyGraphics(const dxfReader& reader) {
-    return reader.getSourceVersion() != DRW::UNKNOWNV;
 }
 
 bool updateRawDxfApplicationDepth(const DRW_Variant& value, int& depth) {
@@ -14402,9 +13300,7 @@ bool validateRawDxfGroups(const std::vector<DRW_Variant>& groups,
                           const std::vector<UTF8STRING>& rawValues,
                           bool hasRawValues,
                           bool binaryOutput,
-                          bool allowRecordBoundaries,
-                          DxfClassifierProfile profile =
-                              DxfClassifierProfile::StandaloneSafe) {
+                          bool allowRecordBoundaries) {
     if (groups.size() > DRW::kMaxDxfApplicationGroupPairs
         || (hasRawValues && rawValues.size() != groups.size())) {
         return false;
@@ -14421,7 +13317,7 @@ bool validateRawDxfGroups(const std::vector<DRW_Variant>& groups,
             return false;
         }
 
-        const RawValType type = classifyDxfCode(code, profile);
+        const RawValType type = classifyDxfCode(code);
         if (writesRawValues
             && !isValidRawDxfLexeme(code, type, rawValues[groupIndex])) {
             return false;
@@ -14454,7 +13350,7 @@ bool validateRawDxfGroups(const std::vector<DRW_Variant>& groups,
         case RawValType::Int32:
         case RawValType::Bool:
             if (group.type() == DRW_Variant::STRING && !binaryOutput
-                && isValidRawDxfNumericString(classifyDxfCode(code, profile),
+                && isValidRawDxfNumericString(classifyDxfCode(code),
                                                group.c_str())) {
                 break;
             }
@@ -14483,6 +13379,7 @@ bool validateRawDxfGroups(const std::vector<DRW_Variant>& groups,
             break;
         }
 
+        // XRECORD data 102 groups are values, not application groups.
         if (code == 0 || (code == 100 && applicationDepth == 0))
             xrecordData = code == 100 && std::string(group.c_str()) == "AcDbXrecord";
         if (code == 102 && xrecordData)
@@ -14499,11 +13396,10 @@ bool validateRawDxfGroups(const std::vector<DRW_Variant>& groups,
 }
 
 bool validateCapturedRawDxfObject(const DRW_RawDxfObject& object,
-                                  bool binaryOutput,
-                                  DxfClassifierProfile profile) {
+                                  bool binaryOutput) {
     return validateRawDxfGroups(object.groups, object.rawValues,
                                 object.hasRawValues, binaryOutput,
-                                /*allowRecordBoundaries=*/false, profile);
+                                /*allowRecordBoundaries=*/false);
 }
 
 enum class DxfProxyPayloadSlot { Primary, Body, Unknown };
@@ -14511,12 +13407,6 @@ enum class DxfProxyPayloadSlot { Primary, Body, Unknown };
 struct DxfProxyCapture {
     DxfProxyPayloadSlot slot = DxfProxyPayloadSlot::Primary;
     bool inProxyRecord = false;
-    // Which 100 subclass the following groups belong to.  A proxy record may
-    // carry additional subclasses -- ODA writes an inline AcDbEvalGraph for
-    // dynamic blocks -- whose group codes collide with the proxy payload codes
-    // (92/93/96 in particular).  Only the proxy subclass's own groups may be
-    // interpreted as payload; the rest are kept verbatim by the raw carrier.
-    bool inProxySubclass = true;
     int applicationDepth = 0;
     std::vector<std::string> applicationGroups;
     bool hasOwner = false;
@@ -14633,6 +13523,7 @@ bool validateProxyDxfPayloads(const DxfProxyCapture& capture) {
             return true;
         if (expected > DRW::kMaxDxfBinaryPayloadBytes * 8u)
             return false;
+        // Files also store bits / 8 + 1 bytes: a spare byte when bits % 8 == 0.
         return (expected + 7u) / 8u == data.size()
             || expected / 8u + 1u == data.size();
     };
@@ -14641,6 +13532,7 @@ bool validateProxyDxfPayloads(const DxfProxyCapture& capture) {
                             capture.primaryByteSize)
         && bitCountMatches(capture.body, capture.hasBodyBitSize,
                            capture.bodyBitSize)
+        // 96/162 may count bytes or bits.
         && (byteCountMatches(capture.unknown, capture.hasUnknownByteSize,
                              capture.unknownByteSize)
             || bitCountMatches(capture.unknown, capture.hasUnknownByteSize,
@@ -14648,14 +13540,11 @@ bool validateProxyDxfPayloads(const DxfProxyCapture& capture) {
 }
 
 int proxyDxfHandleCode(int code) {
-    // Inverse of the DWG typed-handle/DXF group-code mapping (ODA §2.13;
-    // Autodesk DXF handle groups). DXF has absolute handles only, so code 4
-    // is the canonical soft-pointer representation on readback.
     switch (code) {
-    case 330: return 4;
-    case 340: return 5;
-    case 350: return 2;
-    case 360: return 3;
+    case 330: return 2;
+    case 340: return 3;
+    case 350: return 4;
+    case 360: return 5;
     default: return 0;
     }
 }
@@ -14682,33 +13571,6 @@ bool collectProxyDxfGroup(DxfProxyCapture& capture,
         }
         return true;
     }
-
-    if (code == 100) {
-        if (value.type() != DRW_Variant::STRING || value.c_str() == nullptr)
-            return false;
-        // A 100 is a subclass marker only at record level.  Inside a 102
-        // application group it is opaque application data that happens to use
-        // the same code, and letting it move the subclass state would either
-        // disarm the payload interpretation for the rest of the record or
-        // re-arm it inside somebody else's group.  captureRawGroup has already
-        // kept it verbatim either way.
-        if (capture.applicationDepth != 0)
-            return true;
-        const std::string subclass(value.c_str());
-        capture.inProxySubclass =
-            dxfKeywordEquals(subclass, "AcDbProxyEntity")
-            || dxfKeywordEquals(subclass, "AcDbProxyObject")
-            || dxfKeywordEquals(subclass, "AcDbZombieEntity")
-            || dxfKeywordEquals(subclass, "AcDbZombieObject");
-        return true;
-    }
-
-    // Outside the proxy subclass every code below is somebody else's field.
-    // Accept it without interpreting it; captureRawGroup has already kept it.
-    // 102 and 100 have already returned above, so this cannot swallow a
-    // group marker.
-    if (!capture.inProxySubclass)
-        return true;
 
     if (code == 330 || code == 340 || code == 350 || code == 360) {
         std::uint64_t handle = 0;
@@ -14841,6 +13703,7 @@ bool collectProxyDxfGroup(DxfProxyCapture& capture,
         return appendProxyDxfBytes(value, *target);
     }
     case 311:
+        // R2010+ files store the data counted by 162 in 311, objects included.
         capture.inProxyRecord = true;
         return appendProxyDxfBytes(value,
                                    entity || capture.unknownSizeIs162
@@ -14882,7 +13745,7 @@ void applyProxyDxfCommon(DRW_ProxyEntity& entity,
         break;
     case 60:
         if (value.type() == DRW_Variant::INTEGER)
-            entity.visible = (value.i_val() & 1) == 0;
+            entity.visible = value.i_val() == 0;
         break;
     case 67:
         if (value.type() == DRW_Variant::INTEGER)
@@ -15010,48 +13873,20 @@ bool dxfRW::captureRawGroup(DRW_RawDxfObject &obj, int code,
         const bool validHandle = reader->allowsWideHandleLexemes()
             ? reader->isValidHandleLexeme()
             : reader->isValidHandleString();
-        if (!validHandle) {
-            recordOperationDiagnostic(
-                DRW::OperationPhase::Validation,
-                DRW::OperationCause::ValidationFailure,
-                "invalid-handle",
-                code == DRW::dxfCode::HANDLE
-                    ? "a DXF raw record contains an invalid self handle"
-                    : "a DXF raw record contains an invalid handle reference");
+        if (!validHandle)
             return false;
-        }
     }
     if (code == DRW::dxfCode::HANDLE && selfHandle) {
         std::uint64_t rawHandle = 0;
-        if (!parseRawDxfHandleLexeme(reader->getString(), rawHandle)) {
-            recordOperationDiagnostic(
-                DRW::OperationPhase::Validation,
-                DRW::OperationCause::ValidationFailure,
-                "invalid-handle",
-                "a DXF raw record contains an invalid self handle");
+        if (!parseRawDxfHandleLexeme(reader->getString(), rawHandle))
             return false;
-        }
-        if (rawHandle != 0 && m_readRawHandles.count(rawHandle) != 0) {
-            const bool hasDiagnosticHandle =
-                rawHandle <= std::numeric_limits<std::uint32_t>::max();
-            recordOperationDiagnostic(
-                DRW::OperationPhase::Validation,
-                DRW::OperationCause::ValidationFailure,
-                "duplicate-handle",
-                "a DXF raw record reuses a previously seen self handle", 0,
-                false, hasDiagnosticHandle
-                    ? static_cast<std::uint32_t>(rawHandle)
-                    : 0,
-                hasDiagnosticHandle);
-            return false;
-        }
         if (!reader->registerSelfHandle())
             return false;
-        if (rawHandle != 0)
-            m_readRawHandles.insert(rawHandle);
+        if (rawHandle != 0 && !m_readRawHandles.insert(rawHandle).second)
+            return false;
     }
     try {
-        switch (classifyDxfCode(code, reader->classifierProfile())) {
+        switch (classifyDxfCode(code)) {
         case RawValType::Int16:
         case RawValType::Int32:
         case RawValType::Bool:
@@ -15243,7 +14078,6 @@ bool dxfRW::processRawObject() {
             return setError(DRW::BAD_CODE_PARSED);
     }
 
-    recordInvalidRawHandleDiagnostic();
     return setError(DRW::BAD_READ_OBJECTS);
 }
 
@@ -15273,8 +14107,7 @@ bool dxfRW::processRawEntity() {
                 return setError(DRW::BAD_READ_ENTITIES);
             if (requiresDxfSelfHandle(*reader) && !hasRawDxfSelfHandle(ent))
                 return setError(DRW::BAD_READ_ENTITIES);
-            if (proxyHost.proxyGraphics.size() >= 16
-                && canDecodeProxyGraphics(*reader))
+            if (proxyHost.proxyGraphics.size() >= 16)
                 DRW_ProxyGraphicDecoder::decode(
                     proxyHost.proxyGraphics, reader->getSourceVersion(),
                     *iface, proxyHost);
@@ -15289,10 +14122,13 @@ bool dxfRW::processRawEntity() {
         // parse the common fields needed by the proxy decoder's draw state.
         switch (code) {
         case DRW::dxfCode::HANDLE:
-            // Code 5 is identity metadata for the raw carrier. Do not route
-            // it through the proxy host: DRW_Entity::parseCode registers the
-            // handle and would reject a later raw entity before captureRawGroup
-            // can provide the duplicate-handle diagnostic.
+            // A wide raw handle has no typed proxy-host representation. Keep
+            // its source lexeme in the raw carrier and do not turn it into a
+            // misleading zero handle for proxy-graphic decoding.
+            if (reader->isValidHandleString()
+                && !proxyHost.parseCode(code, reader)) {
+                return setError(DRW::BAD_CODE_PARSED);
+            }
             break;
         case DRW::dxfCode::LAYER:
         case 6:
@@ -15316,7 +14152,6 @@ bool dxfRW::processRawEntity() {
             return setError(DRW::BAD_CODE_PARSED);
     }
 
-    recordInvalidRawHandleDiagnostic();
     return setError(DRW::BAD_READ_ENTITIES);
 }
 
@@ -15350,12 +14185,11 @@ bool dxfRW::processProxyEntity() {
 
             entity.handle = raw.handle;
             entity.parentHandle = capture.hasOwner ? capture.ownerHandle
-                                                   : static_cast<std::uint32_t>(DRW::NoHandle);
+                                                   : DRW::NoHandle;
             raw.parentHandle = entity.parentHandle;
             if (!applyProxyDxfCapture(entity, std::move(capture)))
                 return setError(DRW::BAD_READ_ENTITIES);
-            if (entity.proxyGraphics.size() >= 16
-                && canDecodeProxyGraphics(*reader))
+            if (entity.proxyGraphics.size() >= 16)
                 DRW_ProxyGraphicDecoder::decode(
                     entity.proxyGraphics, reader->getSourceVersion(),
                     *iface, entity);
@@ -15378,7 +14212,7 @@ bool dxfRW::processProxyEntity() {
 }
 
 // ACAD_PROXY_OBJECT follows the same DXF proxy-data policy as the entity, but
-// code 311 belongs to object data rather than the entity's unknown slot.
+// code 311 belongs to object data unless a 162 size introduces it.
 bool dxfRW::processProxyObject() {
     DRW_DBG("dxfRW::processProxyObject\n");
     int code;
@@ -15406,7 +14240,7 @@ bool dxfRW::processProxyObject() {
 
             object.handle = raw.handle;
             object.parentHandle = capture.hasOwner ? capture.ownerHandle
-                                                   : static_cast<std::uint32_t>(DRW::NoHandle);
+                                                   : DRW::NoHandle;
             raw.parentHandle = object.parentHandle;
             applyProxyDxfCapture(object, std::move(capture));
             iface->addProxyObject(object);
@@ -15431,24 +14265,23 @@ bool dxfRW::writeRawDxfGroups(
     const std::vector<UTF8STRING> &rawValues,
     bool hasRawValues,
     DRW::Version sourceVersion,
-    bool remapSourceHandles,
-    bool useLegacyClassifier) {
+    bool remapSourceHandles) {
     if (writer == nullptr
         || (sourceVersion != DRW::UNKNOWNV && sourceVersion != version)) {
         m_writeError = true;
         return false;
     }
-    const DxfClassifierProfile profile = useLegacyClassifier
-        ? DxfClassifierProfile::LibreCadMasterLegacy
-        : DxfClassifierProfile::StandaloneSafe;
     if (!validateRawDxfGroups(groups, rawValues, hasRawValues, binFile,
-                              /*allowRecordBoundaries=*/true, profile)) {
+                              /*allowRecordBoundaries=*/true)) {
         m_writeError = true;
         return false;
     }
 
     auto writeString = [this](int code, const std::string &value) {
-        if (!writer->writeString(code, value)) {
+        // A string read from binary DXF may hold a line break, which an ASCII
+        // value cannot: caret-encode it there, as XDATA strings are.
+        if (!writer->writeString(
+                code, binFile ? value : dxfCaretEncodedControls(value))) {
             m_writeError = true;
             return false;
         }
@@ -15535,7 +14368,7 @@ bool dxfRW::writeRawDxfGroups(
             written = writeString(v.code(), std::string(v.c_str()));
             break;
         case DRW_Variant::INTEGER: {
-            switch (classifyDxfCode(v.code(), profile)) {
+            switch (classifyDxfCode(v.code())) {
             case RawValType::Int16:
                 written = writeInt16(v.code(), v.i_val());
                 break;
@@ -15552,13 +14385,13 @@ bool dxfRW::writeRawDxfGroups(
             break;
         }
         case DRW_Variant::INTEGER64:
-            if (classifyDxfCode(v.code(), profile) == RawValType::Int64)
+            if (classifyDxfCode(v.code()) == RawValType::Int64)
                 written = writeInt64(v.code(), v.i64_val());
             else
                 m_writeError = true;
             break;
         case DRW_Variant::DOUBLE:
-            if (classifyDxfCode(v.code(), profile) == RawValType::Dbl)
+            if (classifyDxfCode(v.code()) == RawValType::Dbl)
                 written = writeDouble(v.code(), v.d_val());
             else
                 m_writeError = true;
@@ -15582,13 +14415,10 @@ bool dxfRW::writeRawDxfObject(DRW_RawDxfObject *obj) {
         m_writeError = true;
         return false;
     }
-    const DxfClassifierProfile profile = m_useTargetLegacyClassifier
-        ? DxfClassifierProfile::LibreCadMasterLegacy
-        : DxfClassifierProfile::StandaloneSafe;
     if (obj->name.empty()
         || !validateRawDxfGroups(obj->groups, obj->rawValues,
                                  obj->hasRawValues, binFile,
-                                 /*allowRecordBoundaries=*/false, profile)
+                                 /*allowRecordBoundaries=*/false)
         || (requiresDxfSelfHandle(version) && !hasRawDxfSelfHandle(*obj))) {
         m_writeError = true;
         return false;
@@ -15604,101 +14434,11 @@ bool dxfRW::writeRawDxfObject(DRW_RawDxfObject *obj) {
     if (!writeString(0, obj->name))
         return false;
     if (!writeRawDxfGroups(obj->groups, obj->rawValues, obj->hasRawValues,
-                            obj->m_version, /*remapSourceHandles=*/true,
-                            m_useTargetLegacyClassifier))
+                            obj->m_version, /*remapSourceHandles=*/true))
         return false;
     if (!record.commit()) {
         m_writeError = true;
         return false;
-    }
-    return true;
-}
-
-bool dxfRW::remapAcdsAsmDataOwnerHandles(
-    DRW_RawDxfSection &section) {
-    if (!dxfKeywordEquals(section.m_name, "ACDSDATA"))
-        return true;
-
-    const std::vector<DRW_Variant>& groups = section.m_groups;
-    for (std::size_t recordStart = 0; recordStart < groups.size();) {
-        if (groups[recordStart].code() != 0
-            || groups[recordStart].type() != DRW_Variant::STRING
-            || groups[recordStart].c_str() == nullptr) {
-            ++recordStart;
-            continue;
-        }
-
-        std::size_t recordEnd = recordStart + 1;
-        while (recordEnd < groups.size()
-               && groups[recordEnd].code() != 0)
-            ++recordEnd;
-
-        if (!dxfKeywordEquals(groups[recordStart].c_str(), "ACDSRECORD")) {
-            recordStart = recordEnd;
-            continue;
-        }
-
-        std::size_t idSectionCount = 0;
-        std::size_t asmDataCount = 0;
-        std::size_t ownerHandleCount = 0;
-        std::size_t ownerHandleIndex = groups.size();
-        std::uint64_t sourceHandle = 0;
-        bool ownerHandleIsString = false;
-        bool inIdSection = false;
-
-        for (std::size_t groupIndex = recordStart + 1;
-             groupIndex < recordEnd; ++groupIndex) {
-            const DRW_Variant& group = groups[groupIndex];
-            if (group.code() == 2) {
-                if (group.type() != DRW_Variant::STRING
-                    || group.c_str() == nullptr) {
-                    inIdSection = false;
-                    continue;
-                }
-                inIdSection = dxfKeywordEquals(group.c_str(), "AcDbDs::ID");
-                if (inIdSection)
-                    ++idSectionCount;
-                if (dxfKeywordEquals(group.c_str(), "ASM_Data"))
-                    ++asmDataCount;
-            } else if (inIdSection && group.code() == 320) {
-                ++ownerHandleCount;
-                ownerHandleIndex = groupIndex;
-                if (group.type() == DRW_Variant::STRING
-                    && group.c_str() != nullptr) {
-                    ownerHandleIsString = parseRawDxfHandleLexeme(
-                        group.c_str(), sourceHandle);
-                } else {
-                    ownerHandleIsString = false;
-                }
-            }
-        }
-
-        if (asmDataCount != 0) {
-            if (asmDataCount != 1 || idSectionCount != 1
-                || ownerHandleCount != 1 || !ownerHandleIsString
-                || sourceHandle == 0
-                || sourceHandle > std::numeric_limits<std::uint32_t>::max()) {
-                return failDxfWrite();
-            }
-            const std::uint32_t source =
-                static_cast<std::uint32_t>(sourceHandle);
-            if (m_writingContext.ambiguousSourceHandles.count(source) != 0)
-                return failDxfWrite();
-            const auto emitted =
-                m_writingContext.modelerSourceHandleToMintedMap.find(source);
-            if (emitted
-                == m_writingContext.modelerSourceHandleToMintedMap.end())
-                return failDxfWrite();
-
-            const std::string emittedHandle = toHexStr(emitted->second);
-            section.m_groups[ownerHandleIndex].addString(320, emittedHandle);
-            if (section.m_hasRawValues) {
-                if (ownerHandleIndex >= section.m_rawValues.size())
-                    return failDxfWrite();
-                section.m_rawValues[ownerHandleIndex] = emittedHandle;
-            }
-        }
-        recordStart = recordEnd;
     }
     return true;
 }
@@ -15716,26 +14456,19 @@ bool dxfRW::writeRawDxfSection(const DRW_RawDxfSection &section) {
         m_writeError = true;
         return false;
     }
-    const DxfClassifierProfile profile = m_useTargetLegacyClassifier
-        ? DxfClassifierProfile::LibreCadMasterLegacy
-        : DxfClassifierProfile::StandaloneSafe;
-    DRW_RawDxfSection output = section;
-    if (!validateRawDxfGroups(output.m_groups, output.m_rawValues,
-                              output.m_hasRawValues, binFile,
-                              /*allowRecordBoundaries=*/true, profile)) {
+    if (!validateRawDxfGroups(section.m_groups, section.m_rawValues,
+                              section.m_hasRawValues, binFile,
+                              /*allowRecordBoundaries=*/true)) {
         m_writeError = true;
         return false;
     }
-    if (!remapAcdsAsmDataOwnerHandles(output))
-        return false;
     DxfWriterRecordScope record(*writer);
     if (!writer->writeString(0, "SECTION")
-        || !writer->writeString(2, output.m_name)
-        || !writeRawDxfGroups(output.m_groups, output.m_rawValues,
-                              output.m_hasRawValues,
-                              output.m_version,
-                              /*remapSourceHandles=*/false,
-                              m_useTargetLegacyClassifier)
+        || !writer->writeString(2, section.m_name)
+        || !writeRawDxfGroups(section.m_groups, section.m_rawValues,
+                              section.m_hasRawValues,
+                              section.m_version,
+                              /*remapSourceHandles=*/false)
         || !writer->writeString(0, "ENDSEC")) {
         m_writeError = true;
         return false;
@@ -16178,20 +14911,23 @@ bool dxfRW::writeLayout(DRW_Layout *ent) {
     writer->writeDouble(27, ent->ucsYAxis.y);
     writer->writeDouble(37, ent->ucsYAxis.z);
     writer->writeInt16(76, ent->orthoViewType);
-    if (ent->shadePlotHandle.ref != 0)
-        writer->writeString(333, toHexStr(ent->shadePlotHandle.ref));
-    if (ent->paperSpaceBlockRecordHandle.ref != 0)
-        writer->writeString(
-            330, toHexStr(ent->paperSpaceBlockRecordHandle.ref));
-    if (ent->lastActiveViewportHandle.ref != 0)
-        writer->writeString(
-            331, toHexStr(ent->lastActiveViewportHandle.ref));
-    if (ent->namedUcsHandle.ref != 0)
-        writer->writeString(
-            345, toHexStr(ent->namedUcsHandle.ref));
-    if (ent->baseUcsHandle.ref != 0)
-        writer->writeString(
-            346, toHexStr(ent->baseUcsHandle.ref));
+    const std::uint32_t shadePlot = resolveReference(ent->shadePlotHandle.ref);
+    const std::uint32_t paperSpace =
+        resolveReference(ent->paperSpaceBlockRecordHandle.ref);
+    const std::uint32_t activeViewport =
+        resolveReference(ent->lastActiveViewportHandle.ref);
+    const std::uint32_t namedUcs = resolveReference(ent->namedUcsHandle.ref);
+    const std::uint32_t baseUcs = resolveReference(ent->baseUcsHandle.ref);
+    if (shadePlot != 0)
+        writer->writeString(333, toHexStr(shadePlot));
+    if (paperSpace != 0)
+        writer->writeString(330, toHexStr(paperSpace));
+    if (activeViewport != 0)
+        writer->writeString(331, toHexStr(activeViewport));
+    if (namedUcs != 0)
+        writer->writeString(345, toHexStr(namedUcs));
+    if (baseUcs != 0)
+        writer->writeString(346, toHexStr(baseUcs));
     if (!ent->extData.empty() && !writeExtData(ent->extData))
         return false;
     return !writer->hasWriteError();
@@ -16217,229 +14953,12 @@ void dxfRW::writeObjectOwner(std::uint32_t parentHandle) {
         m_writeError = true;
         return;
     }
-    if (version < DRW::AC1014)
-        return;  // R14+ object records carry owner handles.
+    if (version <= DRW::AC1014)
+        return;  //pre-R2000 DXF has no 330 owner handles in OBJECTS
     if (parentHandle != 0)
-        writer->writeString(330, toHexStr(remapObjectHandle(parentHandle)));
+        writer->writeString(330, toHexStr(parentHandle));
     else
         writer->writeString(330, "C");
-}
-
-bool dxfRW::writeDictionary(DRW_Dictionary *ent) {
-    if (version < DRW::AC1014 || !preflightTableEntry(ent)
-        || ent->handle == 0 || ent->hardOwner < 0 || ent->hardOwner > 1
-        || ent->cloning < 0
-        || ent->cloning > std::numeric_limits<std::int16_t>::max()
-        || ent->m_entries.size() > DRW_Dictionary::kMaxEntries
-        || !ent->hasCompleteDxfEntries()) {
-        m_writeError = true;
-        return false;
-    }
-
-    const std::uint32_t handle = remapObjectHandle(ent->handle);
-    if (handle == 0 || isDxfFixedOutputHandle(handle)
-        || !reserveHandle(handle)) {
-        m_writeError = true;
-        return false;
-    }
-    RecordStateScope state(*this, ent);
-    DxfWriterRecordScope record(*writer);
-    if (!writer->writeString(0, "DICTIONARY")
-        || !writer->writeString(5, toHexStr(handle))
-        || !writeTableEntryAppData(*ent))
-        return false;
-    writeObjectOwner(static_cast<std::uint32_t>(ent->parentHandle));
-    writer->writeString(100, "AcDbDictionary");
-    writer->writeInt16(280, ent->hardOwner);
-    if (version > DRW::AC1014)
-        writer->writeInt16(281, ent->cloning);
-    for (const DRW_Dictionary::Entry& entry : ent->m_entries) {
-        if (entry.m_name.empty() || !isSafeDxfRecordText(entry.m_name)) {
-            m_writeError = true;
-            return false;
-        }
-        const std::uint32_t child = remapObjectHandle(entry.m_handle);
-        if (!writer->writeUtf8String(3, entry.m_name)
-            || !writer->writeString(ent->hardOwner == 1 ? 360 : 350,
-                                    toHexStr(child)))
-            return false;
-    }
-    if (!ent->extData.empty() && !writeExtData(ent->extData))
-        return false;
-    if (writer->hasWriteError() || !record.commit()) {
-        m_writeError = true;
-        return false;
-    }
-    state.commit();
-    return true;
-}
-
-bool dxfRW::writeXRecord(DRW_XRecord *ent) {
-    if (version < DRW::AC1014 || !preflightTableEntry(ent)
-        || ent->handle == 0 || ent->m_rawDataValid
-        || ent->m_dataEntries.size() > dwgSafety::MaxOwnedObjectCount
-        || ent->m_values.size() > dwgSafety::MaxOwnedObjectCount
-        || ent->m_handleValues.size() > dwgSafety::MaxOwnedObjectCount
-        || ent->m_cloning < 0
-        || ent->m_cloning > std::numeric_limits<std::int16_t>::max()
-        || std::any_of(ent->m_handleValues.cbegin(),
-                       ent->m_handleValues.cend(), [](const auto& value) {
-                           return value.first == 0;
-                       })) {
-        m_writeError = true;
-        return false;
-    }
-
-    const std::uint32_t handle = remapObjectHandle(ent->handle);
-    if (handle == 0 || isDxfFixedOutputHandle(handle)
-        || !reserveHandle(handle)) {
-        m_writeError = true;
-        return false;
-    }
-    RecordStateScope state(*this, ent);
-    DxfWriterRecordScope record(*writer);
-    if (!writer->writeString(0, "XRECORD")
-        || !writer->writeString(5, toHexStr(handle))
-        || !writeTableEntryAppData(*ent))
-        return false;
-    writeObjectOwner(static_cast<std::uint32_t>(ent->parentHandle));
-    writer->writeString(100, "AcDbXrecord");
-    if (version > DRW::AC1014 && ent->m_cloning != 0)
-        writer->writeInt16(280, ent->m_cloning);
-
-    const auto isHandleCode = [](int code) {
-        return (code >= 320 && code <= 369) || (code >= 390 && code <= 399)
-            || (code >= 480 && code <= 481) || code == 5 || code == 105
-            || (code >= 1005 && code <= 1009);
-    };
-    const auto isBinaryCode = [](int code) {
-        return (code >= 310 && code <= 319) || code == 1004;
-    };
-    const auto emitHandle = [this](int code, std::uint64_t value) {
-        if (value > std::numeric_limits<std::uint32_t>::max())
-            return false;
-        return writer->writeString(
-            code, toHexStr(remapObjectHandle(static_cast<std::uint32_t>(value))));
-    };
-    const auto emitValue = [&](const DRW_Variant& value) {
-        const int code = value.code();
-        if (code <= 0 || code > 1071)
-            return false;
-        if (isHandleCode(code)) {
-            switch (value.type()) {
-            case DRW_Variant::INTEGER:
-                if (value.i_val() < 0)
-                    return false;
-                return emitHandle(code,
-                                  static_cast<std::uint32_t>(value.i_val()));
-            case DRW_Variant::INTEGER64:
-                if (value.i64_val() < 0)
-                    return false;
-                return emitHandle(code,
-                                  static_cast<std::uint64_t>(value.i64_val()));
-            case DRW_Variant::STRING: {
-                const char* text = value.c_str();
-                if (text == nullptr || *text == '\0')
-                    return false;
-                std::uint64_t parsed = 0;
-                const char* end = text + std::char_traits<char>::length(text);
-                const auto result = std::from_chars(text, end, parsed, 16);
-                return result.ec == std::errc{} && result.ptr == end
-                    && emitHandle(code, parsed);
-            }
-            default:
-                return false;
-            }
-        }
-        if (isBinaryCode(code)) {
-            if (value.type() != DRW_Variant::BINARY)
-                return false;
-            const std::vector<std::uint8_t>* bytes = value.binary();
-            if (bytes == nullptr)
-                return false;
-            static constexpr char hex[] = "0123456789ABCDEF";
-            if (bytes->empty())
-                return writer->writeString(code, "");
-            for (std::size_t offset = 0; offset < bytes->size();) {
-                const std::size_t count = std::min<std::size_t>(
-                    127u, bytes->size() - offset);
-                std::string encoded;
-                encoded.reserve(count * 2u);
-                for (std::size_t i = 0; i < count; ++i) {
-                    const std::uint8_t byte = (*bytes)[offset + i];
-                    encoded.push_back(hex[byte >> 4u]);
-                    encoded.push_back(hex[byte & 0x0Fu]);
-                }
-                if (!writer->writeString(code, encoded))
-                    return false;
-                offset += count;
-            }
-            return true;
-        }
-        if (value.type() == DRW_Variant::COORD) {
-            DRW_Coord* point = value.coord();
-            if (point == nullptr || !std::isfinite(point->x)
-                || !std::isfinite(point->y) || !std::isfinite(point->z))
-                return false;
-            return writer->writeDouble(code, point->x)
-                && writer->writeDouble(code + 10, point->y)
-                && writer->writeDouble(code + 20, point->z);
-        }
-        const DxfClassifierProfile profile = m_useTargetLegacyClassifier
-            ? DxfClassifierProfile::LibreCadMasterLegacy
-            : DxfClassifierProfile::StandaloneSafe;
-        switch (value.type()) {
-        case DRW_Variant::STRING:
-            return classifyDxfCode(code, profile) == RawValType::Str
-                && value.content.s != nullptr
-                && writer->writeUtf8String(code, *value.content.s);
-        case DRW_Variant::INTEGER:
-            switch (classifyDxfCode(code, profile)) {
-            case RawValType::Int16:
-                return writer->writeInt16(code, value.i_val());
-            case RawValType::Int32:
-                return writer->writeInt32(code, value.i_val());
-            case RawValType::Bool:
-                return writer->writeBool(code, value.i_val() != 0);
-            default:
-                return false;
-            }
-        case DRW_Variant::INTEGER64:
-            return classifyDxfCode(code, profile) == RawValType::Int64
-                && writer->writeInt64(code, value.i64_val());
-        case DRW_Variant::DOUBLE:
-            return classifyDxfCode(code, profile) == RawValType::Dbl
-                && std::isfinite(value.d_val())
-                && writer->writeDouble(code, value.d_val());
-        default:
-            return false;
-        }
-    };
-
-    const std::vector<DRW_Variant>& values = ent->m_dataEntries.empty()
-        ? ent->m_values : ent->m_dataEntries;
-    for (const DRW_Variant& value : values) {
-        if (!emitValue(value)) {
-            m_writeError = true;
-            return false;
-        }
-    }
-    if (ent->m_dataEntries.empty()) {
-        for (const auto& handleValue : ent->m_handleValues) {
-            if (!emitHandle(handleValue.first, handleValue.second)) {
-                m_writeError = true;
-                return false;
-            }
-        }
-    }
-    if (!ent->extData.empty() && !writeExtData(ent->extData))
-        return false;
-    if (writer->hasWriteError() || !record.commit()) {
-        m_writeError = true;
-        return false;
-    }
-    state.commit();
-    return true;
 }
 
 bool dxfRW::writeSun(DRW_Sun *ent) {
@@ -16562,8 +15081,9 @@ bool dxfRW::writeGeoData(DRW_GeoData *ent) {
     writeObjectOwner(static_cast<std::uint32_t>(ent->parentHandle));
     writer->writeString(100, "AcDbGeoData");
     writer->writeInt32(90, ent->m_version != 0 ? ent->m_version : 3);
-    if (ent->m_hostBlockHandle != 0)
-        writer->writeString(330, toHexStr(ent->m_hostBlockHandle));
+    const std::uint32_t hostBlock = resolveReference(ent->m_hostBlockHandle);
+    if (hostBlock != 0)
+        writer->writeString(330, toHexStr(hostBlock));
     writer->writeInt16(70, ent->m_coordinatesType);
     writer->writeDouble(10, ent->m_designPoint.x);
     writer->writeDouble(20, ent->m_designPoint.y);
@@ -16717,12 +15237,14 @@ bool dxfRW::writeSortEntsTable(DRW_SortEntsTable *ent) {
     for (std::size_t i = 0; i < entryCount; ++i) {
         const std::uint32_t entitySource = ent->m_entityHandles[i];
         std::uint32_t entityHandle = 0;
-        if (!resolveEntity(entitySource, entityHandle))
-            return failDxfWrite();
         const std::uint32_t sortSource = ent->m_sortHandles[i];
         std::uint32_t sortHandle = 0;
-        if (!resolveSort(sortSource, sortHandle))
-            return failDxfWrite();
+        if (!resolveEntity(entitySource, entityHandle)
+            || !resolveSort(sortSource, sortHandle)) {
+            // The entity is not written, or several share its source handle.
+            noteLeftOut("draw-order entry of an entity not written");
+            continue;
+        }
         writer->writeString(331, toHexStr(entityHandle));
         writer->writeString(5, toHexStr(sortHandle));
     }
@@ -16735,9 +15257,11 @@ bool dxfRW::writeSortEntsTable(DRW_SortEntsTable *ent) {
 // references, cached value string, and child value records preserved by the
 // typed FIELD model.
 bool dxfRW::writeField(DRW_Field *ent) {
+    if (version < DRW::AC1015)
+        return leaveOutUnsupported("FIELD");
     if (!preflightTableEntry(ent))
         return false;
-    if (version < DRW::AC1015 || ent == nullptr || writer == nullptr
+    if (ent == nullptr || writer == nullptr
         || !canWriteDxfField(version, *ent)) {
         m_writeError = true;
         return false;
@@ -16764,13 +15288,17 @@ bool dxfRW::writeField(DRW_Field *ent) {
         && writeUtf8String(2, ent->m_fieldCode);
     if (!ent->m_formatString.empty())
         written = written && writeUtf8String(4, ent->m_formatString);
+    const std::vector<std::uint32_t> childHandles =
+        resolveReferences(ent->m_childHandles);
+    const std::vector<std::uint32_t> objectHandles =
+        resolveReferences(ent->m_objectHandles);
     written = written && writer->writeInt32(
-        90, static_cast<int>(ent->m_childHandles.size()));
-    for (std::uint32_t child : ent->m_childHandles)
+        90, static_cast<int>(childHandles.size()));
+    for (std::uint32_t child : childHandles)
         written = written && writeString(360, toHexStr(child));
     written = written && writer->writeInt32(
-        97, static_cast<int>(ent->m_objectHandles.size()));
-    for (std::uint32_t object : ent->m_objectHandles)
+        97, static_cast<int>(objectHandles.size()));
+    for (std::uint32_t object : objectHandles)
         written = written && writeString(331, toHexStr(object));
     written = written
         && writer->writeInt32(91, ent->m_evaluationOptionFlags)
@@ -16782,15 +15310,39 @@ bool dxfRW::writeField(DRW_Field *ent) {
         && writer->writeInt32(93, static_cast<int>(ent->m_childValues.size()));
 
     auto writeChildValue = [this](const DRW_Field::ChildValue &child) {
+        DRW_CadValue value = child.m_value;
+        if (value.m_dataType == 64) {
+            const std::uint32_t sourceHandle = value.m_handle != 0
+                ? value.m_handle
+                : static_cast<std::uint32_t>(value.m_value.type()
+                        == DRW_Variant::INTEGER
+                    ? value.m_value.i_val() : 0);
+            value.m_handle = resolveReference(sourceHandle);
+            if (value.m_value.type() == DRW_Variant::INTEGER)
+                value.m_value.addInt(value.m_value.code(),
+                                     static_cast<std::int32_t>(value.m_handle));
+        }
         return writer->writeUtf8String(6, child.m_key)
-            && writeDxfFieldValue(writer.get(), version, child.m_value);
+            && writeDxfFieldValue(writer.get(), version, value);
     };
     for (const DRW_Field::ChildValue &child : ent->m_childValues)
         written = written && writeChildValue(child);
 
     if (dxfFieldValueHasData(ent->m_value)) {
+        DRW_CadValue value = ent->m_value;
+        if (value.m_dataType == 64) {
+            const std::uint32_t sourceHandle = value.m_handle != 0
+                ? value.m_handle
+                : static_cast<std::uint32_t>(value.m_value.type()
+                        == DRW_Variant::INTEGER
+                    ? value.m_value.i_val() : 0);
+            value.m_handle = resolveReference(sourceHandle);
+            if (value.m_value.type() == DRW_Variant::INTEGER)
+                value.m_value.addInt(value.m_value.code(),
+                                     static_cast<std::int32_t>(value.m_handle));
+        }
         written = written && writeUtf8String(7, "ACFD_FIELD_VALUE")
-            && writeDxfFieldValue(writer.get(), version, ent->m_value);
+            && writeDxfFieldValue(writer.get(), version, value);
     }
 
     written = written
@@ -16805,9 +15357,11 @@ bool dxfRW::writeField(DRW_Field *ent) {
 
 // FIELDLIST (AcDbIdSet / AcDbFieldList, custom class).
 bool dxfRW::writeFieldList(DRW_FieldList *ent) {
+    if (version < DRW::AC1015)
+        return leaveOutUnsupported("FIELDLIST");
     if (!preflightTableEntry(ent))
         return false;
-    if (version < DRW::AC1015 || ent == nullptr || writer == nullptr
+    if (ent == nullptr || writer == nullptr
         || !canWriteDxfFieldList(*ent)) {
         m_writeError = true;
         return false;
@@ -16821,10 +15375,17 @@ bool dxfRW::writeFieldList(DRW_FieldList *ent) {
     writeObjectOwner(static_cast<std::uint32_t>(ent->parentHandle));
     if (!written || writer->hasWriteError() || !writeTableEntryAppData(*ent))
         return false;
+    std::vector<std::uint32_t> fieldHandles;
+    fieldHandles.reserve(ent->m_fieldHandles.size());
+    for (const std::uint32_t field : ent->m_fieldHandles) {
+        const std::uint32_t resolved = resolveReference(field);
+        if (field == 0 || resolved != 0)
+            fieldHandles.push_back(resolved);
+    }
     written = written && writeString(100, "AcDbIdSet")
-        && writer->writeInt32(90, static_cast<int>(ent->m_fieldHandles.size()))
+        && writer->writeInt32(90, static_cast<int>(fieldHandles.size()))
         && writer->writeBool(290, ent->m_unknown != 0);
-    for (std::uint32_t field : ent->m_fieldHandles)
+    for (std::uint32_t field : fieldHandles)
         written = written && writeString(330, toHexStr(field));
     written = written && writeString(100, "AcDbFieldList");
     if (!written || (!ent->extData.empty() && !writeExtData(ent->extData))) {
@@ -16839,7 +15400,7 @@ bool dxfRW::writeFieldList(DRW_FieldList *ent) {
 // fields, and handle references 340-343.
 bool dxfRW::writeMLeaderStyle(DRW_MLeaderStyle *ent) {
     if (version < DRW::AC1021)
-        return rejectUnsupportedDxfWrite();
+        return leaveOutUnsupported("MLEADERSTYLE");
     if (!preflightTableEntry(ent))
         return false;
     writer->writeString(0, "MLEADERSTYLE");
@@ -16857,20 +15418,26 @@ bool dxfRW::writeMLeaderStyle(DRW_MLeaderStyle *ent) {
     writer->writeDouble(41, ent->secondSegmentAngle);
     writer->writeInt32(173, ent->leaderType);
     writer->writeInt32(91, ent->leaderColor);
-    if (ent->leaderLineTypeHandle.ref != 0)
-    writer->writeString(340, toHexStr(ent->leaderLineTypeHandle.ref));
+    const std::uint32_t leaderLineType =
+        resolveReference(ent->leaderLineTypeHandle.ref);
+    if (leaderLineType != 0)
+        writer->writeString(340, toHexStr(leaderLineType));
     writer->writeInt32(92, ent->leaderLineWeight);
     writer->writeBool(290, ent->landingEnabled);
     writer->writeDouble(42, ent->landingGap);
     writer->writeBool(291, ent->autoIncludeLanding);
     writer->writeDouble(43, ent->landingDistance);
     writer->writeUtf8String(3, ent->description);
-    if (ent->arrowHeadBlockHandle.ref != 0)
-    writer->writeString(341, toHexStr(ent->arrowHeadBlockHandle.ref));
+    const std::uint32_t arrowHeadBlock =
+        resolveReference(ent->arrowHeadBlockHandle.ref);
+    if (arrowHeadBlock != 0)
+        writer->writeString(341, toHexStr(arrowHeadBlock));
     writer->writeDouble(44, ent->arrowHeadSize);
     writer->writeUtf8String(300, ent->textDefault);
-    if (ent->textStyleHandle.ref != 0)
-    writer->writeString(342, toHexStr(ent->textStyleHandle.ref));
+    const std::uint32_t textStyle =
+        resolveReference(ent->textStyleHandle.ref);
+    if (textStyle != 0)
+        writer->writeString(342, toHexStr(textStyle));
     writer->writeInt32(174, ent->leftAttachment);
     writer->writeInt32(178, ent->rightAttachment);
     writer->writeInt32(175, ent->textAngleType);
@@ -16880,8 +15447,9 @@ bool dxfRW::writeMLeaderStyle(DRW_MLeaderStyle *ent) {
     writer->writeBool(292, ent->textFrameEnabled);
     writer->writeBool(297, ent->alwaysAlignTextLeft);
     writer->writeDouble(46, ent->alignSpace);
-    if (ent->blockHandle.ref != 0)
-    writer->writeString(343, toHexStr(ent->blockHandle.ref));
+    const std::uint32_t block = resolveReference(ent->blockHandle.ref);
+    if (block != 0)
+        writer->writeString(343, toHexStr(block));
     writer->writeInt32(94, ent->blockColor);
     writer->writeDouble(47, ent->blockScale.x);
     writer->writeDouble(49, ent->blockScale.y);
@@ -17436,6 +16004,8 @@ bool dxfRW::writeDimensionAssociation(DRW_DimensionAssociation *ent) {
 
 bool dxfRW::writeEvaluationGraph(DRW_EvaluationGraph *ent,
                                  const char *recordName) {
+    if (version < DRW::AC1021)
+        return leaveOutUnsupported("EVALUATION_GRAPH");
     if (!preflightTableEntry(ent)
         || ent == nullptr || writer == nullptr || recordName == nullptr
         || *recordName == '\0'
@@ -17452,8 +16022,7 @@ bool dxfRW::writeEvaluationGraph(DRW_EvaluationGraph *ent,
     if (version > DRW::AC1014) {
         written = written && writeString(
             330, ent->parentHandle != 0
-                ? toHexStr(remapObjectHandle(
-                      static_cast<std::uint32_t>(ent->parentHandle)))
+                ? toHexStr(static_cast<std::uint32_t>(ent->parentHandle))
                 : "C");
     }
     written = written && writeString(100, "AcDbEvalGraph")
@@ -17465,8 +16034,7 @@ bool dxfRW::writeEvaluationGraph(DRW_EvaluationGraph *ent,
             && writer->writeInt32(93, node.m_flags)
             && writer->writeInt32(95, node.m_nextNodeIndex);
         written = written
-            && writeString(360, toHexStr(
-                   remapObjectHandle(node.m_expressionHandle)));
+            && writeString(360, toHexStr(node.m_expressionHandle));
         written = written
             && writer->writeInt32(92, node.m_data1)
             && writer->writeInt32(92, node.m_data2)
@@ -17517,95 +16085,23 @@ DRW::Version dxfRW::getVersion() const {
     return version;
 }
 
+void dxfRW::noteTableRecordHandle(std::uint32_t source, std::uint32_t written) {
+    // A table record is written under a handle of its own; a reference to
+    // the handle it was read with follows it.
+    if (version > DRW::AC1009 && source != 0 && written != 0
+        && source != written)
+        m_handleRemap.emplace(source, written);
+}
+
+DRW::Version dxfRW::getSourceVersion() const {
+    return m_sourceVersion;
+}
+
 DRW::error dxfRW::getError() const{
     return error;
 }
 
-void dxfRW::beginOperationDiagnostic(DRW::OperationKind kind) {
-    m_lastDiagnostic = {};
-    m_lastDiagnostic.operation = kind;
-}
-
-void dxfRW::recordOperationDiagnostic(
-    DRW::OperationPhase phase, DRW::OperationCause cause, const char* code,
-    const char* message, std::uint64_t offset, bool hasOffset,
-    std::uint32_t handle, bool hasHandle, bool secondary) {
-    DRW::OperationDiagnosticEntry entry;
-    entry.phase = phase;
-    entry.cause = cause;
-    entry.code = code == nullptr ? std::string{} : std::string{code};
-    entry.message = message == nullptr ? std::string{} : std::string{message};
-    entry.offset = offset;
-    entry.handle = handle;
-    entry.hasOffset = hasOffset;
-    entry.hasHandle = hasHandle;
-    if (secondary) {
-        if (m_lastDiagnostic.secondary.size()
-            < DRW::OperationDiagnostic::MaxSecondaryEntries)
-            m_lastDiagnostic.secondary.push_back(std::move(entry));
-        return;
-    }
-    if (m_lastDiagnostic.failed())
-        return;
-    m_lastDiagnostic.phase = phase;
-    m_lastDiagnostic.cause = cause;
-    m_lastDiagnostic.code = std::move(entry.code);
-    m_lastDiagnostic.message = std::move(entry.message);
-    m_lastDiagnostic.offset = offset;
-    m_lastDiagnostic.handle = handle;
-    m_lastDiagnostic.hasOffset = hasOffset;
-    m_lastDiagnostic.hasHandle = hasHandle;
-}
-
-void dxfRW::recordOperationDiagnosticForError(DRW::error value) {
-    if (value == DRW::BAD_NONE)
-        return;
-    const OperationErrorMapping mapped = mapOperationError(value);
-    recordOperationDiagnostic(mapped.phase, mapped.cause, mapped.code,
-                              mapped.message);
-}
-
-void dxfRW::recordInvalidRawHandleDiagnostic() {
-    if (reader == nullptr)
-        return;
-    const int invalidHandleCode = reader->lastInvalidHandleCode();
-    if (invalidHandleCode == 0)
-        return;
-    recordOperationDiagnostic(
-        DRW::OperationPhase::Validation,
-        DRW::OperationCause::ValidationFailure,
-        "invalid-handle",
-        invalidHandleCode == DRW::dxfCode::HANDLE
-            ? "a DXF raw record contains an invalid self handle"
-            : "a DXF raw record contains an invalid handle reference");
-}
-
-DRW_OperationDiagnostic dxfRW::getLastDiagnostic() const {
-    DRW_OperationDiagnostic result = m_lastDiagnostic;
-    if (!result.failed() && error != DRW::BAD_NONE) {
-        const OperationErrorMapping mapped = mapOperationError(error);
-        result.phase = mapped.phase;
-        result.cause = mapped.cause;
-        result.code = mapped.code;
-        result.message = mapped.message;
-    }
-    return result;
-}
-
 bool dxfRW::setError(const DRW::error lastError){
     error = lastError;
-    recordOperationDiagnosticForError(lastError);
     return (DRW::BAD_NONE == error);
-}
-
-bool dxfRW::failDxfReadBudget() {
-    if (reader == nullptr || !reader->recordBudgetExceeded())
-        return false;
-    recordOperationDiagnostic(
-        DRW::OperationPhase::Validation,
-        DRW::OperationCause::ResourceLimit,
-        "dxf-record-budget",
-        "the aggregate DXF read-record budget was exhausted");
-    setError(DRW::BAD_CODE_PARSED);
-    return true;
 }

@@ -17,7 +17,7 @@ Makefile*
 *.dll
 *.exe
 *.cmake
-tools/__pycache__/
+!libdxfrw_sources.cmake
 *.patch
 *~
 *bz2

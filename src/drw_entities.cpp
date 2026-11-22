@@ -18,10 +18,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cmath>
 #include <cstring>
 #include <limits>
-#include <stdexcept>
 #include <vector>
 #include "drw_entities.h"
 #include "intern/dxfreader.h"
@@ -35,6 +33,20 @@
 #include "intern/dwgsafety.h"
 
 namespace {
+
+// The two wire forms of an embedded MTEXT (AcDbMTextObjectEmbedded).
+enum class EmbeddedMTextForm {
+    // What AutoCAD writes into a multi-line ATTRIB / ATTDEF: every MTEXT
+    // field from the entity mode on, the R2018 "not annotative" block
+    // included, then the annotative data. Checked against an AutoCAD drawing,
+    // the ODA specification (ATTRIB, R2018+) and ACadSharp.
+    Full,
+    // IsNotAnnotative, one more bit, then the annotative data. GEOPOSITIONMARKER
+    // keeps this form because there is no AutoCAD drawing to check it against;
+    // LibreCAD also wrote it into attributes before it matched AutoCAD, so
+    // the attribute reader still accepts it.
+    Short
+};
 
 struct EmbeddedMTextHandleInfo {
     bool m_ownerHandle = false;
@@ -57,6 +69,7 @@ struct EmbeddedMTextHandleInfo {
 static bool parseEmbeddedMTextDwg(DRW::Version version, dwgBuffer *buf,
                                   dwgBuffer *sBuf, DRW_MText& mtext,
                                   EmbeddedMTextHandleInfo& info,
+                                  EmbeddedMTextForm form,
                                   std::uint64_t bodyEndBit =
                                       std::numeric_limits<std::uint64_t>::max(),
                                   std::uint64_t stringEndBit =
@@ -84,137 +97,11 @@ constexpr std::int32_t kMaxMTextColumnHeights = 4096;
 constexpr std::int32_t kMaxMLeaderItems = 5000;
 constexpr std::int32_t kMaxLeaderVertices = 5000;
 constexpr std::uint16_t kMaxLoftedSurfaceModelerFormatVersion = 3;
-// Resource ceilings for the deliberately narrow AC1015 SAT v1 extraction
-// path. They are not DWG format maxima; oversized carriers stay opaque.
-constexpr std::size_t kMaxDwgSatV1Blocks = 65536;
 
 constexpr std::int32_t kSplineFlagMethodFitPoints = 1;
 constexpr std::int32_t kSplineFlagClosed = 4;
 constexpr std::int32_t kSplineFlagUseKnotParameter = 8;
 constexpr std::int32_t kSplineKnotParamCustom = 15;
-
-// DWG spline scenarios do not store DXF's planar bit or plane normal. Only
-// advertise a plane when the decoded geometry defines one unambiguously.
-bool deriveSplinePlaneNormal(
-    const std::vector<std::shared_ptr<DRW_Coord>>& points,
-    const DRW_Coord* startTangent, const DRW_Coord* endTangent,
-    DRW_Coord& normal) {
-    if (points.size() < 2 || points.front() == nullptr)
-        return false;
-
-    const DRW_Coord& origin = *points.front();
-    double coordinateScale = std::max({1.0, std::fabs(origin.x),
-                                       std::fabs(origin.y),
-                                       std::fabs(origin.z)});
-    for (const auto& point : points) {
-        if (point == nullptr || !std::isfinite(point->x)
-            || !std::isfinite(point->y) || !std::isfinite(point->z))
-            return false;
-        coordinateScale = std::max({coordinateScale, std::fabs(point->x),
-                                    std::fabs(point->y),
-                                    std::fabs(point->z)});
-    }
-    const double pointTolerance = std::numeric_limits<double>::epsilon()
-                                * coordinateScale * 64.0;
-
-    std::vector<DRW_Coord> directions;
-    directions.reserve(points.size() + 1);
-    for (std::size_t i = 1; i < points.size(); ++i) {
-        const double x = points[i]->x - origin.x;
-        const double y = points[i]->y - origin.y;
-        const double z = points[i]->z - origin.z;
-        const double length = std::hypot(x, y, z);
-        if (!std::isfinite(length))
-            return false;
-        if (length > pointTolerance)
-            directions.emplace_back(x / length, y / length, z / length);
-    }
-    const auto addTangentDirection = [&directions](const DRW_Coord* tangent) {
-        if (tangent == nullptr)
-            return true;
-        if (!std::isfinite(tangent->x) || !std::isfinite(tangent->y)
-            || !std::isfinite(tangent->z))
-            return false;
-        const double length = std::hypot(tangent->x, tangent->y, tangent->z);
-        if (!std::isfinite(length))
-            return false;
-        if (length > 0.0)
-            directions.emplace_back(tangent->x / length, tangent->y / length,
-                                    tangent->z / length);
-        return true;
-    };
-    if (!addTangentDirection(startTangent)
-        || !addTangentDirection(endTangent) || directions.size() < 2)
-        return false;
-
-    double nx = 0.0;
-    double ny = 0.0;
-    double nz = 0.0;
-    bool havePlane = false;
-    for (std::size_t i = 1; i < directions.size() && !havePlane; ++i) {
-        for (std::size_t j = 0; j < i; ++j) {
-            nx = directions[j].y * directions[i].z
-               - directions[j].z * directions[i].y;
-            ny = directions[j].z * directions[i].x
-               - directions[j].x * directions[i].z;
-            nz = directions[j].x * directions[i].y
-               - directions[j].y * directions[i].x;
-            const double normalLength = std::hypot(nx, ny, nz);
-            if (normalLength > 1e-12) {
-                nx /= normalLength;
-                ny /= normalLength;
-                nz /= normalLength;
-                havePlane = true;
-                break;
-            }
-        }
-    }
-    if (!havePlane)
-        return false;
-
-    const double absNx = std::fabs(nx);
-    const double absNy = std::fabs(ny);
-    const double absNz = std::fabs(nz);
-    const double dominant = absNx >= absNy && absNx >= absNz ? nx
-        : absNy >= absNz ? ny : nz;
-    if (dominant < 0.0) {
-        nx = -nx;
-        ny = -ny;
-        nz = -nz;
-    }
-
-    for (const auto& point : points) {
-        const double distance = (point->x - origin.x) * nx
-                              + (point->y - origin.y) * ny
-                              + (point->z - origin.z) * nz;
-        if (!std::isfinite(distance) || std::fabs(distance) > pointTolerance)
-            return false;
-    }
-
-    const auto tangentInPlane = [nx, ny, nz](const DRW_Coord* tangent) {
-        if (tangent == nullptr)
-            return true;
-        if (!std::isfinite(tangent->x) || !std::isfinite(tangent->y)
-            || !std::isfinite(tangent->z))
-            return false;
-        const double length = std::hypot(tangent->x, tangent->y, tangent->z);
-        if (!std::isfinite(length))
-            return false;
-        if (length == 0.0)
-            return true;
-        const double deviation = tangent->x * nx + tangent->y * ny
-                              + tangent->z * nz;
-        const double tangentTolerance = std::numeric_limits<double>::epsilon()
-                                      * length * 64.0;
-        return std::isfinite(deviation)
-            && std::fabs(deviation) <= tangentTolerance;
-    };
-    if (!tangentInPlane(startTangent) || !tangentInPlane(endTangent))
-        return false;
-
-    normal = DRW_Coord(nx, ny, nz);
-    return true;
-}
 
 bool isValidCount(std::int32_t count, std::int32_t maxCount) {
     return count >= 0 && count <= maxCount;
@@ -224,20 +111,6 @@ bool readDxfIntInRange(const std::unique_ptr<dxfReader>& reader,
                        int minimum, int maximum, int& value) {
     value = reader->getInt32();
     return value >= minimum && value <= maximum;
-}
-
-bool readDxfBool(const std::unique_ptr<dxfReader>& reader, bool& value) {
-    int parsed = 0;
-    if (!readDxfIntInRange(reader, 0, 1, parsed))
-        return false;
-    value = parsed != 0;
-    return true;
-}
-
-template <typename T>
-bool finiteSurfaceMatrix(const T& values) {
-    return std::all_of(values.begin(), values.end(),
-                       [](double value) { return std::isfinite(value); });
 }
 
 int hexNibble(char c) {
@@ -473,10 +346,10 @@ bool copyDwgBitRange(const dwgBuffer& source, std::uint64_t startBit,
     if (endBit > sourceEnd)
         return false;
     const std::uint64_t startByte = startBit >> 3;
-    const std::uint64_t bitCount = endBit - startBit;
-    const std::uint64_t byteCount = (bitCount >> 3)
-        + ((bitCount & 7u) != 0 ? 1u : 0u);
-    if (byteCount > std::numeric_limits<std::size_t>::max()
+    const std::uint64_t endByte = (endBit >> 3) + ((endBit & 7u) != 0);
+    const std::uint64_t byteCount = endByte - startByte;
+    if (endByte < startByte
+        || byteCount > std::numeric_limits<std::size_t>::max()
         || byteCount > static_cast<std::uint64_t>(std::numeric_limits<int>::max())
         || !DRW::resize(data, static_cast<int>(byteCount)))
         return false;
@@ -490,94 +363,6 @@ bool copyDwgBitRange(const dwgBuffer& source, std::uint64_t startBit,
     }
     return data.empty()
         || (copy.getBytes(data.data(), data.size()) && copy.isGood());
-}
-
-// Find an exact byte sequence in a DWG bit stream without materializing the
-// containing object body. Candidate positions stay byte-aligned relative to
-// startBit, as raw ACIS file bytes are read from the current bit cursor.
-bool findUniqueDwgBytePattern(const dwgBuffer& source,
-                              std::uint64_t startBit,
-                              std::uint64_t endBit,
-                              const std::uint8_t* pattern,
-                              std::size_t patternSize,
-                              std::size_t& matchCount,
-                              std::uint64_t& matchStartBit) {
-    matchCount = 0;
-    matchStartBit = 0;
-    if (pattern == nullptr || patternSize == 0 || startBit > endBit
-        || patternSize > std::numeric_limits<std::uint64_t>::max() / 8u
-        || patternSize > 64)
-        return false;
-    const std::uint64_t patternBits =
-        static_cast<std::uint64_t>(patternSize) * 8u;
-    const std::uint64_t searchableBytes = (endBit - startBit) / 8u;
-    if (patternBits > endBit - startBit || searchableBytes < patternSize)
-        return true;
-
-    dwgBuffer cursor = source.forkIndependent();
-    if (!cursor.setPosition(startBit >> 3))
-        return false;
-    cursor.setBitPos(static_cast<std::uint8_t>(startBit & 7u));
-    if (!cursor.isGood())
-        return false;
-
-    // KMP keeps the scan linear in the body size and avoids a seek/fork for
-    // each candidate byte. DWG object frames can carry multi-megabyte SABs.
-    std::array<std::size_t, 64> prefix{};
-    for (std::size_t i = 1, matched = 0; i < patternSize; ++i) {
-        while (matched != 0 && pattern[i] != pattern[matched])
-            matched = prefix[matched - 1];
-        if (pattern[i] == pattern[matched])
-            ++matched;
-        prefix[i] = matched;
-    }
-    std::size_t matched = 0;
-    for (std::uint64_t byteIndex = 0; byteIndex < searchableBytes;
-         ++byteIndex) {
-        const std::uint8_t byte = cursor.getRawChar8();
-        if (!cursor.isGood())
-            return false;
-        while (matched != 0 && byte != pattern[matched])
-            matched = prefix[matched - 1];
-        if (byte == pattern[matched])
-            ++matched;
-        if (matched == patternSize) {
-            if (matchCount == std::numeric_limits<std::size_t>::max())
-                return false;
-            ++matchCount;
-            matchStartBit = startBit
-                + (byteIndex + 1u - patternSize) * 8u;
-            if (matchCount > 1)
-                return true;
-            matched = prefix[matched - 1];
-        }
-    }
-    return true;
-}
-
-bool matchesDwgBytePatternAt(const dwgBuffer& source,
-                             std::uint64_t startBit,
-                             std::uint64_t endBit,
-                             const std::uint8_t* pattern,
-                             std::size_t patternSize) {
-    if (pattern == nullptr || patternSize == 0
-        || patternSize > std::numeric_limits<std::uint64_t>::max() / 8u)
-        return false;
-    const std::uint64_t patternBits =
-        static_cast<std::uint64_t>(patternSize) * 8u;
-    if (startBit > endBit || patternBits > endBit - startBit)
-        return false;
-    dwgBuffer probe = source.forkIndependent();
-    if (!probe.setPosition(startBit >> 3))
-        return false;
-    probe.setBitPos(static_cast<std::uint8_t>(startBit & 7u));
-    if (!probe.isGood())
-        return false;
-    for (std::size_t i = 0; i < patternSize; ++i) {
-        if (probe.getRawChar8() != pattern[i] || !probe.isGood())
-            return false;
-    }
-    return true;
 }
 
 bool readBoundedBitShort(dwgBuffer& buffer, std::uint64_t endBit,
@@ -718,14 +503,6 @@ std::uint64_t tableTextEndBit(const dwgBuffer *bodyBuf,
     return textBuf == bodyBuf ? bounds.bodyEndBit : bounds.stringEndBit;
 }
 
-bool readBoundedRawShort16(dwgBuffer& buffer, std::uint64_t endBit,
-                           std::uint16_t& value) {
-    if (!proxyEntityHasBits(buffer, endBit, 16))
-        return false;
-    value = buffer.getRawShort16();
-    return buffer.isGood();
-}
-
 bool skipTableBit(dwgBuffer& buffer, std::uint64_t endBit) {
     bool value = false;
     return readBoundedBit(buffer, endBit, value);
@@ -744,16 +521,6 @@ bool skipTableBitLong(dwgBuffer& buffer, std::uint64_t endBit) {
 bool skipTableBitDouble(dwgBuffer& buffer, std::uint64_t endBit) {
     double value = 0.0;
     return readBoundedBitDouble(buffer, endBit, value);
-}
-
-[[maybe_unused]] bool skipTableRawChar8(dwgBuffer& buffer, std::uint64_t endBit) {
-    std::uint8_t value = 0;
-    return readBoundedRawChar8(buffer, endBit, value);
-}
-
-bool skipTableRawShort16(dwgBuffer& buffer, std::uint64_t endBit) {
-    std::uint16_t value = 0;
-    return readBoundedRawShort16(buffer, endBit, value);
 }
 
 bool readBounded3BitDouble(dwgBuffer& buffer, std::uint64_t endBit,
@@ -1089,6 +856,156 @@ bool readBoundedDwgTextBody(
         && std::isfinite(data.thickness) && std::isfinite(data.oblique)
         && std::isfinite(data.angle) && std::isfinite(data.height)
         && std::isfinite(data.widthscale);
+}
+
+// R2018 MTEXT: the fields that follow a set "is not annotative" bit. AutoCAD
+// writes the same block for a stand-alone MTEXT and for the MTEXT embedded in
+// a multi-line ATTRIB / ATTDEF, so both codecs go through these helpers.
+struct DwgMTextR2018Block {
+    std::uint16_t m_version = 0;
+    bool m_defaultFlag = false;
+    std::int32_t m_attachment = 0;
+    DRW_Coord m_xAxisDir;
+    DRW_Coord m_insertionPoint;
+    double m_rectWidth = 0.0;
+    double m_rectHeight = 0.0;
+    double m_extentsWidth = 0.0;
+    double m_extentsHeight = 0.0;
+    std::uint16_t m_columnType = 0;
+    std::int32_t m_columnCount = 0;
+    double m_columnWidth = 0.0;
+    double m_columnGutter = 0.0;
+    bool m_columnAutoHeight = false;
+    bool m_columnFlowReversed = false;
+    std::vector<double> m_columnHeights;
+};
+
+bool readBoundedDwgMTextR2018Block(dwgBuffer& body, std::uint64_t bodyEndBit,
+                                   DwgMTextR2018Block& block) {
+    // The registered application handle of this block is in the handle
+    // stream. The extents come width first here, height first in the fields
+    // before the text.
+    if (!readBoundedBitShort(body, bodyEndBit, block.m_version)
+        || !readBoundedBit(body, bodyEndBit, block.m_defaultFlag)
+        || !readBoundedBitLong(body, bodyEndBit, block.m_attachment)
+        || !readBoundedBitCoord(body, bodyEndBit, block.m_xAxisDir)
+        || !readBoundedBitCoord(body, bodyEndBit, block.m_insertionPoint)
+        || !readBoundedBitDouble(body, bodyEndBit, block.m_rectWidth)
+        || !readBoundedBitDouble(body, bodyEndBit, block.m_rectHeight)
+        || !readBoundedBitDouble(body, bodyEndBit, block.m_extentsWidth)
+        || !readBoundedBitDouble(body, bodyEndBit, block.m_extentsHeight)
+        || !readBoundedBitShort(body, bodyEndBit, block.m_columnType)
+        || block.m_columnType > 2)
+        return false;
+    if (block.m_columnType != 0) {
+        if (!readBoundedBitLong(body, bodyEndBit, block.m_columnCount)
+            || !isValidCount(block.m_columnCount, kMaxMTextColumnHeights)
+            || !readBoundedBitDouble(body, bodyEndBit, block.m_columnWidth)
+            || !readBoundedBitDouble(body, bodyEndBit, block.m_columnGutter)
+            || !readBoundedBit(body, bodyEndBit, block.m_columnAutoHeight)
+            || !readBoundedBit(body, bodyEndBit, block.m_columnFlowReversed))
+            return false;
+        if (!block.m_columnAutoHeight && block.m_columnType == 2
+            && block.m_columnCount > 0) {
+            if (!DRW::reserve(block.m_columnHeights, block.m_columnCount))
+                return false;
+            for (std::int32_t i = 0; i < block.m_columnCount; ++i) {
+                double columnHeight = 0.0;
+                if (!readBoundedBitDouble(body, bodyEndBit, columnHeight)
+                    || !std::isfinite(columnHeight))
+                    return false;
+                block.m_columnHeights.push_back(columnHeight);
+            }
+        }
+    }
+    const auto finite = [](const DRW_Coord& point) {
+        return std::isfinite(point.x) && std::isfinite(point.y)
+            && std::isfinite(point.z);
+    };
+    return body.isGood() && finite(block.m_xAxisDir)
+        && finite(block.m_insertionPoint) && std::isfinite(block.m_rectWidth)
+        && std::isfinite(block.m_rectHeight)
+        && std::isfinite(block.m_extentsWidth)
+        && std::isfinite(block.m_extentsHeight);
+}
+
+DwgMTextR2018Block dwgMTextR2018BlockOf(const DRW_MText& mtext) {
+    DwgMTextR2018Block block;
+    block.m_version = mtext.m_r2018Version;
+    block.m_defaultFlag = mtext.m_r2018DefaultFlag;
+    block.m_attachment = mtext.m_r2018Attachment;
+    block.m_xAxisDir = mtext.m_r2018XAxisDir;
+    block.m_insertionPoint = mtext.m_r2018InsertionPoint;
+    block.m_rectWidth = mtext.m_r2018RectWidth;
+    block.m_rectHeight = mtext.m_r2018RectHeight;
+    block.m_extentsWidth = mtext.m_r2018ExtentsWidth;
+    block.m_extentsHeight = mtext.m_r2018ExtentsHeight;
+    block.m_columnType = mtext.m_r2018ColumnType;
+    block.m_columnCount = mtext.m_r2018ColumnCount;
+    block.m_columnWidth = mtext.m_r2018ColumnWidth;
+    block.m_columnGutter = mtext.m_r2018ColumnGutter;
+    block.m_columnAutoHeight = mtext.m_r2018ColumnAutoHeight;
+    block.m_columnFlowReversed = mtext.m_r2018ColumnFlowReversed;
+    block.m_columnHeights = mtext.m_r2018ColumnHeights;
+    return block;
+}
+
+void storeDwgMTextR2018Block(DwgMTextR2018Block&& block, DRW_MText& mtext) {
+    mtext.m_r2018Version = block.m_version;
+    mtext.m_r2018DefaultFlag = block.m_defaultFlag;
+    mtext.m_r2018Attachment = block.m_attachment;
+    mtext.m_r2018XAxisDir = block.m_xAxisDir;
+    mtext.m_r2018InsertionPoint = block.m_insertionPoint;
+    mtext.m_r2018RectWidth = block.m_rectWidth;
+    mtext.m_r2018RectHeight = block.m_rectHeight;
+    mtext.m_r2018ExtentsWidth = block.m_extentsWidth;
+    mtext.m_r2018ExtentsHeight = block.m_extentsHeight;
+    mtext.m_r2018ColumnType = block.m_columnType;
+    mtext.m_r2018ColumnCount = block.m_columnCount;
+    mtext.m_r2018ColumnWidth = block.m_columnWidth;
+    mtext.m_r2018ColumnGutter = block.m_columnGutter;
+    mtext.m_r2018ColumnAutoHeight = block.m_columnAutoHeight;
+    mtext.m_r2018ColumnFlowReversed = block.m_columnFlowReversed;
+    mtext.m_r2018ColumnHeights = std::move(block.m_columnHeights);
+}
+
+bool putDwgMTextR2018Block(dwgBufferW *buf, const DwgMTextR2018Block& block) {
+    const bool listsHeights = !block.m_columnAutoHeight && block.m_columnType == 2;
+    std::int32_t columnCount = block.m_columnCount;
+    if (block.m_columnType > 2 || columnCount < 0
+        || columnCount > kMaxMTextColumnHeights
+        || block.m_columnHeights.size()
+            > static_cast<std::size_t>(kMaxMTextColumnHeights))
+        return false;
+    if (listsHeights && !block.m_columnHeights.empty())
+        columnCount = static_cast<std::int32_t>(block.m_columnHeights.size());
+    if (block.m_columnType != 0 && listsHeights
+        && static_cast<std::size_t>(columnCount)
+            != block.m_columnHeights.size())
+        return false;
+
+    buf->putBitShort(block.m_version);
+    buf->putBit(block.m_defaultFlag ? 1 : 0);
+    buf->putBitLong(block.m_attachment);
+    buf->put3BitDouble(block.m_xAxisDir);
+    buf->put3BitDouble(block.m_insertionPoint);
+    buf->putBitDouble(block.m_rectWidth);
+    buf->putBitDouble(block.m_rectHeight);
+    buf->putBitDouble(block.m_extentsWidth);
+    buf->putBitDouble(block.m_extentsHeight);
+    buf->putBitShort(block.m_columnType);
+    if (block.m_columnType != 0) {
+        buf->putBitLong(columnCount);
+        buf->putBitDouble(block.m_columnWidth);
+        buf->putBitDouble(block.m_columnGutter);
+        buf->putBit(block.m_columnAutoHeight ? 1 : 0);
+        buf->putBit(block.m_columnFlowReversed ? 1 : 0);
+        if (listsHeights) {
+            for (const double columnHeight : block.m_columnHeights)
+                buf->putBitDouble(columnHeight);
+        }
+    }
+    return true;
 }
 
 bool readBoundedHatchGradient(dwgBuffer& body, dwgBuffer *stringBuffer,
@@ -1964,16 +1881,14 @@ bool readSurfaceDwgPayload(const std::vector<std::uint8_t>& data,
 }
 
 int proxyEntityDxfCode(std::uint8_t handleCode) {
-    // Same typed-handle mapping as ACAD_PROXY_OBJECT (ODA §2.13/§20.4.90).
     switch (handleCode) {
-    case 2: return 350;
-    case 3: return 360;
-    case 5: return 340;
+    case 3: return 340;
     case 4:
     case 6:
     case 8:
     case 10:
-    case 12: return 330;
+    case 12: return 350;
+    case 5: return 360;
     default: return 330;
     }
 }
@@ -2110,6 +2025,12 @@ bool finiteSurfaceCoord(const DRW_Coord& value) {
         && std::isfinite(value.z);
 }
 
+template <std::size_t N>
+bool finiteSurfaceMatrix(const std::array<double, N>& values) {
+    return std::all_of(values.begin(), values.end(),
+                       [](double value) { return std::isfinite(value); });
+}
+
 std::uint16_t bitShortFromInt(int value) {
     if (value < 0)
         return 0;
@@ -2237,18 +2158,20 @@ UTF8STRING readTableText(DRW::Version version, dwgBuffer *buf,
         return value;
     }
 
-    std::uint16_t parsedByteLen = 0;
-    if (!readBoundedBitShort(*buf, endBit, parsedByteLen)) {
+    // R2007+ text is a BS count of UTF-16LE code units followed by two bytes
+    // per unit (ODA spec TV/TU; the encoding dwgBuffer::getUCSText reads). The
+    // count is not a byte count: taking `count` bytes leaves the second half of
+    // every string unread and puts every later read of the string stream out
+    // of step, which turns the next length into garbage.
+    std::uint16_t parsedCharCount = 0;
+    if (!readBoundedBitShort(*buf, endBit, parsedCharCount)) {
         buf->invalidate();
         return UTF8STRING();
     }
-    const std::uint32_t byteLen = parsedByteLen;
-    if (byteLen == 0)
+    if (parsedCharCount == 0)
         return UTF8STRING();
-    if (byteLen > kMaxTableStringBytes) {
-        DRW_DBG("TABLE text byte length invalid: "); DRW_DBG(byteLen); DRW_DBG("\n");
-        return UTF8STRING();
-    }
+    // At most 2 * 65535 bytes, far below kMaxTableStringBytes.
+    const std::uint32_t byteLen = static_cast<std::uint32_t>(parsedCharCount) * 2u;
 
     std::vector<std::uint8_t> raw;
     if (!DRW::resize(raw, static_cast<int>(byteLen + 2)))
@@ -2262,6 +2185,8 @@ UTF8STRING readTableText(DRW::Version version, dwgBuffer *buf,
     std::string s(reinterpret_cast<const char*>(raw.data()), byteLen);
     if (buf->decoder)
         s = buf->decoder->toUtf8(s);
+    while (!s.empty() && s.back() == '\0')
+        s.pop_back();
     return s;
 }
 
@@ -2317,7 +2242,14 @@ bool readTableCadValue(DRW::Version version, dwgBuffer *buf, dwgBuffer *strBuf,
 
     if (!readBoundedBitLong(*buf, bounds.bodyEndBit, value.m_dataType))
         return false;
-    const bool emptyR2007Value = version > DRW::AC1018 && (value.m_formatFlags & 3);
+    // Only bit 0 of the value flags marks the payload absent for ACAD_TABLE
+    // cell values (ACadSharp CadValue.IsEmpty). Bit 1 is set on values that do
+    // carry a payload: R2007 cells hold flags 6 (title/data text) and 2
+    // (merged text), both with a kGeneral payload, and only flags 3 (empty
+    // cell) has none. Testing `& 3` skips those payloads and desynchronises
+    // every later cell. The FIELD object reads the same structure but tests
+    // `& 3` (libredwg dwg_spec_shared.h); do not unify the two masks.
+    const bool emptyR2007Value = version > DRW::AC1018 && (value.m_formatFlags & 1);
     if (!emptyR2007Value) {
         switch (value.m_dataType) {
         case 0:
@@ -2457,8 +2389,13 @@ bool skipR2007TableCellOverrides(DRW::Version version, dwgBuffer *buf,
     cell.m_overrideFlags = static_cast<std::uint32_t>(overrideFlags);
     cell.m_virtualEdgeFlags = virtualEdgeFlags;
 
+    // The ODA specification types the cell alignment override as RS, but the
+    // value is stored as a BS (ACadSharp reads it that way). Read as a raw
+    // 16-bit value it swallows bits that belong to the next field: the first
+    // cell that overrides its alignment then decodes as garbage, and so does
+    // every cell after it.
     if (cell.m_overrideFlags & 0x00001
-        && !skipTableRawShort16(*buf, bounds.bodyEndBit))
+        && !skipTableBitShort(*buf, bounds.bodyEndBit))
         return false;
     if (cell.m_overrideFlags & 0x00002
         && !skipTableBit(*buf, bounds.bodyEndBit))
@@ -3194,163 +3131,7 @@ bool parseTableContent(DRW::Version version, dwgBuffer *buf, dwgBuffer *strBuf,
     return good;
 }
 
-std::shared_ptr<DRW_Entity> cloneHatchBoundaryEntity(
-    const std::shared_ptr<DRW_Entity>& entity) {
-    if (!entity)
-        return nullptr;
-
-    // HATCH and MPOLYGON parsers emit only these five concrete boundary edge
-    // types.  Keep the copy operation closed over that wire-format set so a
-    // caller-injected polymorphic edge can never be silently aliased.
-    switch (entity->eType) {
-    case DRW::LINE: {
-        const auto value = std::dynamic_pointer_cast<DRW_Line>(entity);
-        if (value)
-            return std::make_shared<DRW_Line>(*value);
-        break;
-    }
-    case DRW::ARC: {
-        const auto value = std::dynamic_pointer_cast<DRW_Arc>(entity);
-        if (value)
-            return std::make_shared<DRW_Arc>(*value);
-        break;
-    }
-    case DRW::ELLIPSE: {
-        const auto value = std::dynamic_pointer_cast<DRW_Ellipse>(entity);
-        if (value)
-            return std::make_shared<DRW_Ellipse>(*value);
-        break;
-    }
-    case DRW::SPLINE: {
-        const auto value = std::dynamic_pointer_cast<DRW_Spline>(entity);
-        if (value)
-            return std::make_shared<DRW_Spline>(*value);
-        break;
-    }
-    case DRW::LWPOLYLINE: {
-        const auto value = std::dynamic_pointer_cast<DRW_LWPolyline>(entity);
-        if (value)
-            return std::make_shared<DRW_LWPolyline>(*value);
-        break;
-    }
-    default:
-        break;
-    }
-
-    throw std::invalid_argument(
-        "DRW_HatchLoop cannot copy an unsupported boundary entity type");
-}
-
-std::vector<std::shared_ptr<DRW_Entity>> cloneHatchBoundaryEntities(
-    const std::vector<std::shared_ptr<DRW_Entity>>& source) {
-    std::vector<std::shared_ptr<DRW_Entity>> copies;
-    copies.reserve(source.size());
-    for (const auto& entity : source)
-        copies.push_back(cloneHatchBoundaryEntity(entity));
-    return copies;
-}
-
-std::vector<std::shared_ptr<DRW_HatchLoop>> cloneHatchLoops(
-    const std::vector<std::shared_ptr<DRW_HatchLoop>>& source) {
-    std::vector<std::shared_ptr<DRW_HatchLoop>> copies;
-    copies.reserve(source.size());
-    for (const auto& loop : source)
-        copies.push_back(loop ? std::make_shared<DRW_HatchLoop>(*loop)
-                              : nullptr);
-    return copies;
-}
-
 } // namespace
-
-DRW_Entity::DRW_Entity(const DRW_Entity& rhs) {
-    init(rhs);
-}
-
-DRW_Entity& DRW_Entity::operator=(const DRW_Entity& rhs) {
-    if (this != &rhs)
-        init(rhs);
-    return *this;
-}
-
-void DRW_Entity::init(DRW_Entity const& rhs) {
-    eType = rhs.eType;
-    handle = rhs.handle;
-    appData = rhs.appData;
-    parentHandle = rhs.parentHandle;
-    space = rhs.space;
-    layer = rhs.layer;
-    lineType = rhs.lineType;
-    material = rhs.material;
-    color = rhs.color;
-    lWeight = rhs.lWeight;
-    ltypeScale = rhs.ltypeScale;
-    visible = rhs.visible;
-    numProxyGraph = rhs.numProxyGraph;
-    proxyGraphics = rhs.proxyGraphics;
-    color24 = rhs.color24;
-    colorName = rhs.colorName;
-    transparency = rhs.transparency;
-    plotStyle = rhs.plotStyle;
-    shadow = rhs.shadow;
-    shadowHandle = rhs.shadowHandle;
-    fullVisualStyleHandle = rhs.fullVisualStyleHandle;
-    faceVisualStyleHandle = rhs.faceVisualStyleHandle;
-    edgeVisualStyleHandle = rhs.edgeVisualStyleHandle;
-    reactorHandles = rhs.reactorHandles;
-    xDictHandle = rhs.xDictHandle;
-    hasDataStorageRecord = rhs.hasDataStorageRecord;
-    dataStorageHandle = rhs.dataStorageHandle;
-    dataStorageHandleKey = rhs.dataStorageHandleKey;
-    dataStorageData = rhs.dataStorageData;
-    dataStorageSegmentIndex = rhs.dataStorageSegmentIndex;
-    dataStorageSchemaIndex = rhs.dataStorageSchemaIndex;
-    hasDataStoragePayloadMarker = rhs.hasDataStoragePayloadMarker;
-    dataStoragePayloadMarkerOffset = rhs.dataStoragePayloadMarkerOffset;
-    dataStoragePayloadMarkerLength = rhs.dataStoragePayloadMarkerLength;
-    dataStoragePayloadMarkerSection = rhs.dataStoragePayloadMarkerSection;
-    haveExtrusion = rhs.haveExtrusion;
-    pendingAppIdResolutions = rhs.pendingAppIdResolutions;
-    pendingLayerRefResolutions = rhs.pendingLayerRefResolutions;
-    haveNextLinks = rhs.haveNextLinks;
-    hasDsData = rhs.hasDsData;
-    plotFlags = rhs.plotFlags;
-    ltFlags = rhs.ltFlags;
-    materialFlag = rhs.materialFlag;
-    shadowFlag = rhs.shadowFlag;
-    hasFullVisualStyle = rhs.hasFullVisualStyle;
-    hasFaceVisualStyle = rhs.hasFaceVisualStyle;
-    hasEdgeVisualStyle = rhs.hasEdgeVisualStyle;
-    hasAcDbColorH = rhs.hasAcDbColorH;
-    acDbColorHandle = rhs.acDbColorHandle;
-    lTypeH = rhs.lTypeH;
-    layerH = rhs.layerH;
-    nextEntLink = rhs.nextEntLink;
-    prevEntLink = rhs.prevEntLink;
-    ownerHandle = rhs.ownerHandle;
-    xDictFlag = rhs.xDictFlag;
-    numReactors = rhs.numReactors;
-    commonLinkTailValidated = rhs.commonLinkTailValidated;
-    objSize = rhs.objSize;
-    dwgDataEndBit = rhs.dwgDataEndBit;
-    oType = rhs.oType;
-    dwgEedAppIdWriteRefs = rhs.dwgEedAppIdWriteRefs;
-    dwgEedLayerWriteRefs = rhs.dwgEedLayerWriteRefs;
-    dwgEedCodePage = rhs.dwgEedCodePage;
-    extAxisX = rhs.extAxisX;
-    extAxisY = rhs.extAxisY;
-    curr.reset();
-    copyExtDataFrom(rhs);
-}
-
-void DRW_Entity::copyExtDataFrom(const DRW_Entity& source) {
-    std::vector<std::shared_ptr<DRW_Variant>> copies;
-    copies.reserve(source.extData.size());
-    for (const std::shared_ptr<DRW_Variant>& value : source.extData) {
-        copies.push_back(value ? std::make_shared<DRW_Variant>(*value)
-                               : nullptr);
-    }
-    extData.swap(copies);
-}
 
 //! Calculate arbitrary axis
 /*!
@@ -3433,7 +3214,8 @@ bool DRW_Entity::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         ltypeScale = reader->getDouble();
         break;
     case DRW::dxfCode::INVISIBLE:
-        visible = (reader->getInt32() & 1) == 0;
+        // DXF 60 is a scalar visibility value, not a DWG bit field.
+        visible = reader->getInt32() == 0;
         break;
     case 420:
         color24 = reader->getInt32();
@@ -3533,11 +3315,12 @@ bool DRW_Entity::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
             code, DRW_Coord(reader->getDouble(), 0.0, 0.0));
         extData.push_back(curr);
         break;
+    // Files repeat Y and Z after a point's Z (R12 ACAD_MATERIAL_MAPPER and
+    // ASC_SEEDPOINT); a component with no open point is dropped.
     case 1020:
     case 1021:
     case 1022:
     case 1023:
-        // Repeated Y/Z components after a point's Z are tolerated.
         if (curr)
             curr->setCoordY(reader->getDouble());
         break;
@@ -3673,6 +3456,14 @@ bool DRW_Entity::parseDwg(DRW::Version version, dwgBuffer *buf, dwgBuffer* strBu
     // remain transactional.
     if (buf == nullptr)
         return false;
+
+    // The object size in bits is read at a version-dependent point: first
+    // for R2000/R2004, derived for R2010+, and only after the EED and the
+    // graphics data for R13/R14. Every bound computed before that point
+    // spells "unknown" as 0 (the whole frame), so start from it instead of
+    // whatever an earlier parse of this object, or the construction of a
+    // probe entity, left behind.
+    objSize = 0;
 
     DRW_DBG("\n***************************** parsing entity *********************************************\n");
     oType = buf->getObjType(version);
@@ -4580,13 +4371,6 @@ void putEedRawHandleBE(dwgBufferW& buffer, std::uint64_t handle) {
     }
 }
 
-void putEedRawHandleLE(dwgBufferW& buffer, std::uint64_t handle) {
-    for (unsigned index = 0; index < 8; ++index) {
-        buffer.putRawChar8(static_cast<std::uint8_t>(
-            (handle >> (index * 8U)) & 0xFFU));
-    }
-}
-
 bool encodeEedItem(DRW::Version version, const DRW_Variant& value,
                    dwgBufferW& textEncoder, dwgBufferW& output,
                    std::uint64_t resolvedLayerHandle,
@@ -4626,19 +4410,29 @@ bool encodeEedItem(DRW::Version version, const DRW_Variant& value,
         return output.isGood();
     }
     case 1003:
+        // Most significant byte first, as AutoCAD writes the layer handle.
         if (value.type() != DRW_Variant::STRING || resolvedLayerHandle == 0)
             return false;
         output.putRawChar8(3);
-        putEedRawHandleLE(output, resolvedLayerHandle);
+        putEedRawHandleBE(output, resolvedLayerHandle);
         return output.isGood();
     case 1004: {
-        if (value.type() != DRW_Variant::BINARY || value.binary() == nullptr
-            || value.binary()->size() > std::numeric_limits<std::uint8_t>::max()) {
+        std::vector<std::uint8_t> decoded;
+        const auto* bytes = value.type() == DRW_Variant::BINARY ? value.binary() : nullptr;
+        // DXF imports retain binary chunks as hexadecimal strings.
+        if (value.type() == DRW_Variant::STRING && value.content.s != nullptr) {
+            if (value.content.s->size() > 2U * std::numeric_limits<std::uint8_t>::max()
+                || !decodeHexBytes(*value.content.s, decoded)) {
+                return false;
+            }
+            bytes = &decoded;
+        }
+        if (bytes == nullptr || bytes->size() > std::numeric_limits<std::uint8_t>::max()) {
             return false;
         }
         output.putRawChar8(4);
-        output.putRawChar8(static_cast<std::uint8_t>(value.binary()->size()));
-        output.putBytes(value.binary()->data(), value.binary()->size());
+        output.putRawChar8(static_cast<std::uint8_t>(bytes->size()));
+        output.putBytes(bytes->data(), bytes->size());
         return output.isGood();
     }
     case 1005: {
@@ -4677,14 +4471,15 @@ bool encodeEedItem(DRW::Version version, const DRW_Variant& value,
         output.putRawDouble(value.d_val());
         return output.isGood();
     case 1070:
+        // DXF input stores the raw 16-bit field in an int32_t. Accept the
+        // full unsigned bit pattern before writing it back to DWG.
         if (value.type() != DRW_Variant::INTEGER
             || value.i_val() < std::numeric_limits<std::int16_t>::min()
-            || value.i_val() > std::numeric_limits<std::int16_t>::max()) {
+            || value.i_val() > std::numeric_limits<std::uint16_t>::max()) {
             return false;
         }
         output.putRawChar8(70);
-        output.putRawShort16(static_cast<std::uint16_t>(
-            static_cast<std::int16_t>(value.i_val())));
+        output.putRawShort16(static_cast<std::uint16_t>(value.i_val()));
         return output.isGood();
     case 1071: {
         std::int64_t integer = 0;
@@ -4726,6 +4521,8 @@ bool DRW_Entity::encodeDwgEed(
     std::uint32_t appHandle = 0;
     std::uint32_t groupDepth = 0;
     std::uint32_t chunkCount = 0;
+    // The current application's data is left out of the object.
+    bool leavingOut = false;
     dwgBufferW payload;
     const auto flush = [&]() {
         if (payload.data().empty() || payload.data().size()
@@ -4748,21 +4545,25 @@ bool DRW_Entity::encodeDwgEed(
         if (value == nullptr)
             return false;
         if (value->code() == 1001) {
-            if (index != currentAppStart) {
+            if (index != currentAppStart && !leavingOut) {
                 if (groupDepth != 0 || !flush())
                     return false;
             }
             const PendingHandleRef* appIdRef = findEedWriteRef(appIdRefs, index);
-            if (appIdRef == nullptr || appIdRef->handleRef == 0) {
+            if (appIdRef == nullptr
+                || (appIdRef->handleRef == 0 && !appIdRef->leftOut)) {
                 return false;
             }
             appHandle = appIdRef->handleRef;
             currentAppStart = index + 1;
             groupDepth = 0;
+            leavingOut = appIdRef->leftOut;
             continue;
         }
         if (index < currentAppStart)
             return false;
+        if (leavingOut)
+            continue;
         if (value->code() == 1002) {
             if (value->type() != DRW_Variant::STRING || value->content.s == nullptr)
                 return false;
@@ -4801,7 +4602,9 @@ bool DRW_Entity::encodeDwgEed(
         }
         payload.putBytes(item.data().data(), item.data().size());
     }
-    if (currentAppStart == 0 || groupDepth != 0 || !flush())
+    if (currentAppStart == 0)
+        return false;
+    if (!leavingOut && (groupDepth != 0 || !flush()))
         return false;
     output.putBitShort(0);
     return output.isGood();
@@ -4901,9 +4704,9 @@ bool DRW_Entity::encodeDwgCommon(DRW::Version version, dwgBufferW *buf,
     // legacy path (bit 0 + null handle) while round-tripping a real xdict.
     // R2000 (AC1015): no xDictFlag bit; reader's xDictFlag stays 0 so it ALWAYS
     // reads an xdic handle — same emit rule applies.
-    // R2013+ (AC1027+): reader reads xDictFlag then reads haveNextLinks (bit restored).
+    // R2013+ (AC1027+): xDictFlag is followed by the DataStorage flag.
     if (version == DRW::AC1015) {
-        buf->putBit(1);  // nolinks=1 (R2000: no prev/next chain)
+        buf->putBit(m_dwgWriteExplicitLinks ? 0 : 1);
     } else {
         buf->putBit(0);  // xDictFlag=0 (xdic present; real-or-null handle follows)
         if (version > DRW::AC1024) {
@@ -5056,6 +4859,13 @@ bool DRW_Entity::encodeDwgEntHandle(DRW::Version version, dwgBufferW *buf,
     // reader and the cross-project handle-stream contract.
     if (version > DRW::AC1015 && hasAcDbColorH)
         putHardPointerHandle(hb, acDbColorHandle);
+
+    if (version == DRW::AC1015 && m_dwgWriteExplicitLinks) {
+        // Fixed widths let the writer finalize owner chains after all entities
+        // are known without moving object frames or their handle-map offsets.
+        hb->putFixedHandle(4, 4, prevEntLink);
+        hb->putFixedHandle(4, 4, nextEntLink);
+    }
 
     // Layer handle (R2000+ unconditional).  Hard pointer.
     dwgHandle lH;
@@ -5385,10 +5195,8 @@ bool DRW_Spline::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t 
 // carries here.
 void DRW_Spline::encodeDwgSplineBody(DRW::Version version, dwgBufferW *buf) const {
     // Scenario:
-    //   1 = control-point spline (uses knots + control points + weights)
+    //   1 = control-point / rational / planar (uses knots + control + weights)
     //   2 = fit-point (uses fit points + tangents + tolerance)
-// DWG does not store DXF's planar bit or optional normal here; derive those
-// only from the complete control/fit geometry when decoding.
     // When both lists are populated (e.g. DXF-sourced splines), prefer scenario 1
     // (ctrl + knots) and drop the fit list from the DWG stream — scenario 1 has no
     // fit-point section, so writing both would corrupt all subsequent entities.
@@ -5534,48 +5342,9 @@ bool DRW_MText::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t b
     }
     if (version >= DRW::AC1032) {
         buf->putBit(m_r2018IsNotAnnotative ? 1 : 0);
-        if (m_r2018IsNotAnnotative) {
-            buf->putBitShort(m_r2018Version);
-            buf->putBit(m_r2018DefaultFlag ? 1 : 0);
-            buf->putBitLong(m_r2018Attachment);
-            buf->put3BitDouble(m_r2018XAxisDir);
-            buf->put3BitDouble(m_r2018InsertionPoint);
-            buf->putBitDouble(m_r2018RectWidth);
-            buf->putBitDouble(m_r2018RectHeight);
-            buf->putBitDouble(m_r2018ExtentsHeight);
-            buf->putBitDouble(m_r2018ExtentsWidth);
-            if (m_r2018ColumnType > 2
-                || m_r2018ColumnCount < 0
-                || m_r2018ColumnCount > kMaxMTextColumnHeights
-                || m_r2018ColumnHeights.size()
-                    > static_cast<std::size_t>(kMaxMTextColumnHeights))
-                return false;
-            buf->putBitShort(m_r2018ColumnType);
-            if (m_r2018ColumnType != 0) {
-                std::int32_t columnCount = m_r2018ColumnCount;
-                if (!m_r2018ColumnAutoHeight && m_r2018ColumnType == 2
-                    && !m_r2018ColumnHeights.empty()) {
-                    columnCount = static_cast<std::int32_t>(m_r2018ColumnHeights.size());
-                }
-                if (!m_r2018ColumnAutoHeight && m_r2018ColumnType == 2
-                    && static_cast<std::size_t>(columnCount)
-                        != m_r2018ColumnHeights.size())
-                    return false;
-                buf->putBitLong(columnCount);
-                buf->putBitDouble(m_r2018ColumnWidth);
-                buf->putBitDouble(m_r2018ColumnGutter);
-                buf->putBit(m_r2018ColumnAutoHeight ? 1 : 0);
-                buf->putBit(m_r2018ColumnFlowReversed ? 1 : 0);
-                if (!m_r2018ColumnAutoHeight && m_r2018ColumnType == 2) {
-                    for (std::int32_t i = 0; i < columnCount; ++i) {
-                        const double columnHeight = static_cast<size_t>(i) < m_r2018ColumnHeights.size()
-                            ? m_r2018ColumnHeights[static_cast<size_t>(i)]
-                            : 0.0;
-                        buf->putBitDouble(columnHeight);
-                    }
-                }
-            }
-        }
+        if (m_r2018IsNotAnnotative
+            && !putDwgMTextR2018Block(buf, dwgMTextR2018BlockOf(*this)))
+            return false;
     }
 
     if (!encodeDwgEntHandle(version, buf, handleBuf)) return false;
@@ -6268,47 +6037,27 @@ void DRW_Ellipse::applyExtrusion(){
 
 //if ratio > 1 minor axis are greather than major axis, correct it
 void DRW_Ellipse::correctAxis(){
-    double sweep = endparam - staparam;
+    bool complete = false;
     if (staparam == endparam) {
         staparam = 0.0;
         endparam = M_PIx2; //2*M_PI;
-        sweep = M_PIx2;
+        complete = true;
     }
     if (ratio > 1){
-        const double normalLength = std::sqrt(
-            extPoint.x * extPoint.x + extPoint.y * extPoint.y
-            + extPoint.z * extPoint.z);
-        const double majorLength = std::sqrt(
-            secPoint.x * secPoint.x + secPoint.y * secPoint.y
-            + secPoint.z * secPoint.z);
-        if (std::isfinite(normalLength) && normalLength > 0.0
-            && std::isfinite(majorLength) && majorLength > 0.0) {
-            const double nx = extPoint.x / normalLength;
-            const double ny = extPoint.y / normalLength;
-            const double nz = extPoint.z / normalLength;
-            const double minorX = ny * secPoint.z - nz * secPoint.y;
-            const double minorY = nz * secPoint.x - nx * secPoint.z;
-            const double minorZ = nx * secPoint.y - ny * secPoint.x;
-            const double minorLength = std::sqrt(
-                minorX * minorX + minorY * minorY + minorZ * minorZ);
-            const double targetLength = majorLength * ratio;
-            if (std::isfinite(minorLength) && minorLength > 0.0
-                && std::isfinite(targetLength)) {
-                const double axisScale = targetLength / minorLength;
-                secPoint.x = minorX * axisScale;
-                secPoint.y = minorY * axisScale;
-                secPoint.z = minorZ * axisScale;
-            }
-        }
+        if ( fabs(endparam - staparam - M_PIx2) < 1.0e-10)
+            complete = true;
+        double incX = secPoint.x;
+        secPoint.x = -(secPoint.y * ratio);
+        secPoint.y = incX*ratio;
         ratio = 1/ratio;
-        // Swapping the major/minor axes changes the parameter origin by
-        // -PI/2. Normalize only the start and preserve the signed sweep; the
-        // end may legitimately wrap past 2PI (or be less than the start for
-        // a clockwise partial ellipse).
-        staparam = std::fmod(staparam - M_PI_2, M_PIx2);
-        if (staparam < 0.0)
-            staparam += M_PIx2;
-        endparam = staparam + sweep;
+        if (!complete){
+            if (staparam < M_PI_2)
+                staparam += M_PI *2;
+            if (endparam < M_PI_2)
+                endparam += M_PI *2;
+            endparam -= M_PI_2;
+            staparam -= M_PI_2;
+        }
     }
 }
 
@@ -6385,95 +6134,37 @@ bool DRW_Ellipse::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t b
 
 //parts are the number of vertex to split polyline, default 128
 void DRW_Ellipse::toPolyline(DRW_Polyline *pol, int parts){
-    if (pol == nullptr)
-        return;
-    pol->vertlist.clear();
-    pol->flags = 0;
-    pol->basePoint = DRW_Coord(0.0, 0.0, 0.0);
-    pol->extPoint = DRW_Coord(0.0, 0.0, 1.0);
-
-    const double fullTurn = M_PIx2;
-    const double normalLength = std::sqrt(
-        extPoint.x * extPoint.x + extPoint.y * extPoint.y
-        + extPoint.z * extPoint.z);
-    const double majorLength = std::sqrt(
-        secPoint.x * secPoint.x + secPoint.y * secPoint.y
-        + secPoint.z * secPoint.z);
-    const double sweep = endparam - staparam;
-    if (parts <= 0 || !std::isfinite(basePoint.x)
-        || !std::isfinite(basePoint.y) || !std::isfinite(basePoint.z)
-        || !std::isfinite(secPoint.x) || !std::isfinite(secPoint.y)
-        || !std::isfinite(secPoint.z) || !std::isfinite(ratio)
-        || ratio <= 0.0 || !std::isfinite(staparam)
-        || !std::isfinite(endparam) || !std::isfinite(sweep)
-        || !std::isfinite(normalLength) || normalLength <= 0.0
-        || !std::isfinite(majorLength) || majorLength <= 0.0
-        || std::abs(sweep) > fullTurn + 1.0e-10)
-        return;
-
-    const double nx = extPoint.x / normalLength;
-    const double ny = extPoint.y / normalLength;
-    const double nz = extPoint.z / normalLength;
-    const double normalMajorDot = nx * secPoint.x + ny * secPoint.y
-        + nz * secPoint.z;
-    if (std::abs(normalMajorDot) > majorLength * 1.0e-8)
-        return;
-
-    double minorX = ny * secPoint.z - nz * secPoint.y;
-    double minorY = nz * secPoint.x - nx * secPoint.z;
-    double minorZ = nx * secPoint.y - ny * secPoint.x;
-    const double minorLength = std::sqrt(
-        minorX * minorX + minorY * minorY + minorZ * minorZ);
-    if (!std::isfinite(minorLength) || minorLength <= 0.0)
-        return;
-    const double minorScale = majorLength * ratio / minorLength;
-    minorX *= minorScale;
-    minorY *= minorScale;
-    minorZ *= minorScale;
-
-    double start = staparam;
-    double actualSweep = sweep;
-    bool closed = false;
-    if (std::abs(actualSweep) <= 1.0e-10) {
-        start = 0.0;
-        actualSweep = fullTurn;
-        closed = true;
-    } else if (std::abs(std::abs(actualSweep) - fullTurn) <= 1.0e-10) {
-        actualSweep = std::copysign(fullTurn, actualSweep);
-        closed = true;
+    double radMajor, radMinor, cosRot, sinRot, incAngle, curAngle;
+    double cosCurr, sinCurr;
+	radMajor = hypot(secPoint.x, secPoint.y);
+    radMinor = radMajor*ratio;
+    //calculate sin & cos of included angle
+    incAngle = atan2(secPoint.y, secPoint.x);
+    cosRot = cos(incAngle);
+    sinRot = sin(incAngle);
+    incAngle = M_PIx2 / parts;
+    curAngle = staparam;
+    int i = static_cast<int>(curAngle / incAngle);
+    do {
+        if (curAngle > endparam) {
+            curAngle = endparam;
+            i = parts+2;
+        }
+        cosCurr = cos(curAngle);
+        sinCurr = sin(curAngle);
+        double x = basePoint.x + (cosCurr*cosRot*radMajor) - (sinCurr*sinRot*radMinor);
+        double y = basePoint.y + (cosCurr*sinRot*radMajor) + (sinCurr*cosRot*radMinor);
+        pol->addVertex( DRW_Vertex(x, y, 0.0, 0.0));
+        curAngle = (++i)*incAngle;
+    } while (i<parts);
+    if ( fabs(endparam - staparam - M_PIx2) < 1.0e-10){
+        pol->flags = 1;
     }
-
-    const bool planarDefaultXY = std::abs(nx) <= 1.0e-12
-        && std::abs(ny) <= 1.0e-12 && nz > 0.0
-        && std::abs(basePoint.z) <= 1.0e-12
-        && std::abs(secPoint.z) <= majorLength * 1.0e-12;
-    const bool is3d = !planarDefaultXY;
-    pol->flags = (closed ? 1 : 0) | (is3d ? 8 : 0);
-
-    const double scaledSegments = static_cast<double>(parts)
-        * std::abs(actualSweep) / fullTurn;
-    const int segments = closed
-        ? std::max(3, parts)
-        : std::max(1, static_cast<int>(std::ceil(scaledSegments)));
-    const int vertexCount = closed ? segments : segments + 1;
-    for (int i = 0; i < vertexCount; ++i) {
-        const double fraction = static_cast<double>(i) / segments;
-        const double parameter = start + actualSweep * fraction;
-        const double cosine = std::cos(parameter);
-        const double sine = std::sin(parameter);
-        const double x = basePoint.x + secPoint.x * cosine + minorX * sine;
-        const double y = basePoint.y + secPoint.y * cosine + minorY * sine;
-        const double z = basePoint.z + secPoint.z * cosine + minorZ * sine;
-        DRW_Vertex vertex(x, y, z, 0.0);
-        if (is3d)
-            vertex.flags = 32;
-        pol->addVertex(vertex);
-    }
-    pol->vertexcount = static_cast<int>(pol->vertlist.size());
     pol->layer = this->layer;
     pol->lineType = this->lineType;
     pol->color = this->color;
     pol->lWeight = this->lWeight;
+    pol->extPoint = this->extPoint;
 }
 
 void DRW_Trace::applyExtrusion(){
@@ -6587,16 +6278,14 @@ bool DRW_Solid::parseDwg(DRW::Version v, dwgBuffer *buf, std::uint32_t bs){
 
 bool DRW_3Dface::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     switch (code) {
-    case 70: {
-        const int parsedFlag = reader->getInt32();
-        if (parsedFlag < NoEdge || parsedFlag > AllEdges)
-            return false;
-        invisibleflag = parsedFlag;
-        return true;
-    }
+    case 70:
+        invisibleflag = reader->getInt32();
+        break;
     default:
         return DRW_Trace::parseCode(code, reader);
     }
+
+    return true;
 }
 
 bool DRW_3Dface::parseDwg(DRW::Version v, dwgBuffer *buf,
@@ -6703,11 +6392,6 @@ bool DRW_3Dface::parseDwg(DRW::Version v, dwgBuffer *buf,
 void DRW_ModelerGeometry::resetDwgState() {
     DRW_Entity::reset();
     m_modelerVersion = 0;
-    m_hasDxfModelerFlag = false;
-    m_dxfModelerFlag = false;
-    m_hasDxfModelerUid = false;
-    m_dxfModelerUid.clear();
-    m_dwgSourceVersion = DRW::UNKNOWNV;
     m_bodyBitSize = 0;
     m_objectSize = 0;
     m_isEmpty = false;
@@ -6716,8 +6400,6 @@ void DRW_ModelerGeometry::resetDwgState() {
     m_hasWireframe = false;
     m_historyHandle = 0;
     m_rawBytes.clear();
-    m_dwgAcisPayload.clear();
-    m_dxfPayloadChunks.clear();
     m_payloadRanges.clear();
     m_wireframe = DRW_AcisBrep();
     m_wireframeDecoded = false;
@@ -6762,160 +6444,8 @@ bool DRW_ModelerGeometry::parseDwg(DRW::Version v, dwgBuffer *buf, std::uint32_t
     if (parsedHasModelerData
         && !readBoundedBitShort(probe, bodyEndBit, parsedModelerVersion))
         return fail();
-    // ODA v5.4.1 §20.4.41 defines only modeler versions 1 and 2. The
-    // version field is absent for an empty ACIS body, so keep that case
-    // distinct instead of treating its default zero as malformed. R2013+
-    // entities with hasDsData store their SAB in AcDb:AcDsPrototype_1b;
-    // their entity-local BS is not the external carrier's format version
-    // (e.g. LibreDWG traces a local AC1027 sample as 168 before associating
-    // its ACIS BinaryFile record). Do not reject an otherwise valid external-
-    // payload entity for that value; once linked, the SAB signature supplies
-    // the effective modeler version while m_rawBytes retains the frame.
-    if (parsedHasModelerData
-        && parsedModelerVersion != 1 && parsedModelerVersion != 2
-        && !(v > DRW::AC1024 && hasDsData))
-        return fail();
     if (!probe.isGood() || (stringStream != nullptr && !stringStream->isGood()))
         return fail();
-
-    // ODA v5.4.1 §20.4.41: R2000 AC1015 modeler version 1 stores SAT in
-    // length-prefixed blocks; modeler version 2 carries an inline ACIS file
-    // bounded by its signature and tagged End-of-ACIS-data marker. The
-    // AC1021/R2007 and AC1024/R2010 layouts are qualified separately: their
-    // bounded entity bodies may also contain following wireframe fields.
-    // Other versions and ambiguous/incomplete carriers stay opaque; never
-    // treat the remainder of a DWG frame as ACIS data.
-    const std::uint64_t modelerPayloadStartBit = currentDwgBit(&probe);
-    std::vector<std::uint8_t> parsedInlineAcisPayload;
-    std::vector<DRW_ModelerPayloadRange> parsedAcisPayloadRanges;
-    bool hasParsedAcisPayload = false;
-    static constexpr std::uint8_t sabAcisEndMarker[] = {
-        0x0E, 0x03, 'E', 'n', 'd', 0x0E, 0x02, 'o', 'f',
-        0x0E, 0x04, 'A', 'C', 'I', 'S', 0x0D, 0x04,
-        'd', 'a', 't', 'a'};
-    static constexpr std::uint8_t sabHeaderSignature[] = {
-        'A', 'C', 'I', 'S', ' ', 'B', 'i', 'n', 'a', 'r', 'y', 'F', 'i', 'l', 'e'};
-    try {
-        if ((v == DRW::AC1021 || v == DRW::AC1024)
-            && parsedHasModelerData
-            && parsedModelerVersion == 2
-            && matchesDwgBytePatternAt(*sourceBuf, modelerPayloadStartBit,
-                                       bodyEndBit, sabHeaderSignature,
-                                       sizeof(sabHeaderSignature))) {
-            std::size_t markerCount = 0;
-            std::uint64_t markerStartBit = 0;
-            if (findUniqueDwgBytePattern(*sourceBuf, modelerPayloadStartBit,
-                                         bodyEndBit, sabAcisEndMarker,
-                                         sizeof(sabAcisEndMarker), markerCount,
-                                         markerStartBit)
-                && markerCount == 1) {
-                const std::uint64_t markerBits =
-                    static_cast<std::uint64_t>(sizeof(sabAcisEndMarker)) * 8u;
-                const std::uint64_t payloadEndBit = markerStartBit + markerBits;
-                if (payloadEndBit >= markerStartBit
-                    && copyDwgBitRange(*sourceBuf, modelerPayloadStartBit,
-                                       payloadEndBit,
-                                       parsedInlineAcisPayload)
-                    && !parsedInlineAcisPayload.empty()) {
-                    DRW_ModelerPayloadRange parsedInlineAcisRange;
-                    parsedInlineAcisRange.m_kind =
-                        DRW_ModelerPayloadRange::Kind::Sab;
-                    parsedInlineAcisRange.m_section =
-                        DRW_ModelerPayloadRange::Section::Body;
-                    parsedInlineAcisRange.m_offset = static_cast<std::size_t>(
-                        modelerPayloadStartBit >> 3);
-                    parsedInlineAcisRange.m_bitOffset =
-                        static_cast<std::uint8_t>(modelerPayloadStartBit & 7u);
-                    parsedInlineAcisRange.m_length =
-                        parsedInlineAcisPayload.size();
-                    parsedInlineAcisRange.m_consistency =
-                        DRW_ModelerPayloadRange::Consistency::Exact;
-                    parsedInlineAcisRange.m_confidence =
-                        DRW_ModelerPayloadRange::Confidence::Marker;
-                    parsedInlineAcisRange.m_markerText =
-                        "End-of-ACIS-data (tagged SAB marker; AC1021/AC1024)";
-                    parsedAcisPayloadRanges.push_back(
-                        std::move(parsedInlineAcisRange));
-                    hasParsedAcisPayload = true;
-                }
-            }
-        }
-
-        if (v == DRW::AC1015 && parsedHasModelerData
-            && parsedModelerVersion == 1) {
-            dwgBuffer satProbe = probe.forkIndependent();
-            std::vector<std::uint8_t> satPayload;
-            std::vector<DRW_ModelerPayloadRange> satRanges;
-            bool terminated = false;
-            std::size_t blockCount = 0;
-            while (currentDwgBit(&satProbe) < bodyEndBit) {
-                std::int32_t blockSize = 0;
-                if (!readBoundedBitLong(satProbe, bodyEndBit, blockSize))
-                    break;
-                if (blockSize == 0) {
-                    terminated = true;
-                    break;
-                }
-                if (blockSize < 0 || blockCount >= kMaxDwgSatV1Blocks)
-                    break;
-                const std::size_t byteCount =
-                    static_cast<std::size_t>(blockSize);
-                const std::uint64_t dataStartBit = currentDwgBit(&satProbe);
-                if (satPayload.size() > DRW::kMaxDxfBinaryPayloadBytes
-                    || byteCount > DRW::kMaxDxfBinaryPayloadBytes
-                        - satPayload.size()
-                    || dataStartBit > bodyEndBit
-                    || static_cast<std::uint64_t>(byteCount)
-                        > (bodyEndBit - dataStartBit) / 8u)
-                    break;
-
-                satPayload.reserve(satPayload.size() + byteCount);
-                for (std::size_t i = 0; i < byteCount; ++i) {
-                    std::uint8_t value = 0;
-                    if (!readBoundedRawChar8(satProbe, bodyEndBit, value)) {
-                        satPayload.clear();
-                        satRanges.clear();
-                        blockCount = kMaxDwgSatV1Blocks;
-                        break;
-                    }
-                    if (value > 0x20u && value <= 0x7Eu)
-                        value = static_cast<std::uint8_t>(0x9Fu - value);
-                    if (value == '\t')
-                        value = ' ';
-                    satPayload.push_back(value);
-                }
-                if (blockCount >= kMaxDwgSatV1Blocks)
-                    break;
-
-                DRW_ModelerPayloadRange range;
-                range.m_kind = DRW_ModelerPayloadRange::Kind::Sat;
-                range.m_section = DRW_ModelerPayloadRange::Section::Body;
-                range.m_offset = static_cast<std::size_t>(dataStartBit >> 3);
-                range.m_bitOffset =
-                    static_cast<std::uint8_t>(dataStartBit & 7u);
-                range.m_length = byteCount;
-                range.m_declaredByteSize = byteCount;
-                range.m_consistency =
-                    DRW_ModelerPayloadRange::Consistency::Exact;
-                range.m_confidence =
-                    DRW_ModelerPayloadRange::Confidence::DeclaredSize;
-                range.m_markerText = "ODA v5.4.1 §20.4.41 SAT v1 block";
-                satRanges.push_back(std::move(range));
-                ++blockCount;
-            }
-            if (terminated && !satPayload.empty() && !satRanges.empty()) {
-                parsedInlineAcisPayload = std::move(satPayload);
-                parsedAcisPayloadRanges = std::move(satRanges);
-                hasParsedAcisPayload = true;
-            }
-        }
-    } catch (...) {
-        // Exact extraction is optional: an allocation failure must not turn
-        // an otherwise valid typed entity into a failed DWG read.
-        parsedInlineAcisPayload.clear();
-        parsedAcisPayloadRanges.clear();
-        hasParsedAcisPayload = false;
-    }
 
     std::uint64_t handleEndBit = 0;
     if (!dwgHandleStreamEndBit(*sourceBuf, v, objSize, bs, handleEndBit))
@@ -6955,68 +6485,23 @@ bool DRW_ModelerGeometry::parseDwg(DRW::Version v, dwgBuffer *buf, std::uint32_t
     m_modelerDataUnknownBit = parsedUnknownBit;
     m_modelerVersion = parsedModelerVersion;
     m_historyHandle = parsedHistoryHandle;
-    if (hasParsedAcisPayload) {
-        m_payloadRanges = std::move(parsedAcisPayloadRanges);
-        m_dwgAcisPayload = std::move(parsedInlineAcisPayload);
-        m_dwgSourceVersion = v;
-        if (v == DRW::AC1015 && m_modelerVersion == 1) {
-            DRW_DBG("  AC1015 SAT v1 payload bytes: ");
-            DRW_DBG(m_dwgAcisPayload.size());
-            DRW_DBG(" unknown bit: ");
-            DRW_DBG(m_modelerDataUnknownBit);
-            DRW_DBG("\n");
-        }
-    } else if (v == DRW::AC1015 && parsedModelerVersion == 1) {
-        DRW_DBG("  AC1015 SAT v1 payload was not exactly bounded\n");
-    }
     *sourceBuf = handleProbe;
     return true;
 }
 
 bool DRW_ModelerGeometry::parseCode(int code, const std::unique_ptr<dxfReader>& reader) {
     switch (code) {
-    case 2:
-        m_dxfModelerUid = reader->getString();
-        m_hasDxfModelerUid = true;
-        break;
     case 1:
-    case 3: {
-        const std::string text = reader->getString();
-        std::string decodedText;
-        decodedText.reserve(text.size());
-        for (std::size_t i = 0; i < text.size(); ++i) {
-            if (text[i] == '^' && i + 1 < text.size()
-                && text[i + 1] == ' ') {
-                decodedText.push_back('^');
-                ++i;
-            } else {
-                decodedText.push_back(text[i]);
-            }
-        }
-        if (code == 1 && !m_dxfPayloadChunks.empty()
-            && !appendTextBytesChecked(m_rawBytes, "\n",
-                                       dwgSafety::MaxBufferSize))
-            return false;
-        const std::size_t offset = m_rawBytes.size();
-        if (!appendTextBytesChecked(m_rawBytes, decodedText,
+    case 3:
+        if (!appendTextBytesChecked(m_rawBytes, reader->getString(),
                                     dwgSafety::MaxBufferSize))
             return false;
-        m_dxfPayloadChunks.emplace_back(code, offset, decodedText.size());
         break;
-    }
     case 70: {
         const int value = reader->getInt32();
         if (value < 0 || value > std::numeric_limits<std::uint16_t>::max())
             return false;
         m_modelerVersion = static_cast<std::uint16_t>(value);
-        break;
-    }
-    case 290: {
-        const int value = reader->getInt32();
-        if (value != 0 && value != 1)
-            return false;
-        m_dxfModelerFlag = value != 0;
-        m_hasDxfModelerFlag = true;
         break;
     }
     case 350:
@@ -7033,12 +6518,9 @@ bool DRW_ModelerGeometry::parseCode(int code, const std::unique_ptr<dxfReader>& 
             std::vector<std::uint8_t> decoded;
             if (!decodeHexBytes(reader->getString(), decoded))
                 return false;
-            const std::size_t offset = m_rawBytes.size();
-            const std::size_t length = decoded.size();
             if (!appendBytesChecked(m_rawBytes, decoded,
                                     dwgSafety::MaxBufferSize))
                 return false;
-            m_dxfPayloadChunks.emplace_back(code, offset, length);
         }
         break;
     default:
@@ -8675,6 +8157,7 @@ bool DRW_GeoPositionMarker::parseDwg(DRW::Version v, dwgBuffer *buf,
             || !(parsedMText = std::make_unique<DRW_MText>())
             || !parseEmbeddedMTextDwg(v, &bodyTailProbe, &stringProbe,
                                       *parsedMText, embeddedHandles,
+                                      EmbeddedMTextForm::Short,
                                       bodyEndBit, stringEndBit)
             || !bodyTailProbe.isGood() || !stringProbe.isGood())
             return fail();
@@ -8710,30 +8193,7 @@ bool DRW_GeoPositionMarker::parseDwg(DRW::Version v, dwgBuffer *buf,
 bool DRW_Light::encodeDwg(DRW::Version v, dwgBufferW *buf, std::uint32_t bs,
                           dwgBufferW *strBuf, dwgBufferW *handleBuf) {
     (void)bs;
-    if (v < DRW::AC1021 || buf == nullptr
-        || m_color > std::numeric_limits<std::uint16_t>::max()
-        || m_name.size() > kMaxTableStringBytes
-        || m_webFile.size() > kMaxTableStringBytes)
-        return false;
-    const auto finite = [](const DRW_Coord& point) {
-        return std::isfinite(point.x) && std::isfinite(point.y)
-            && std::isfinite(point.z);
-    };
-    if (!finite(m_position) || !finite(m_target)
-        || !std::isfinite(m_intensity)
-        || !std::isfinite(m_attenuationStartLimit)
-        || !std::isfinite(m_attenuationEndLimit)
-        || !std::isfinite(m_hotspotAngle)
-        || !std::isfinite(m_falloffAngle))
-        return false;
-    if (m_hasPhotometricData
-        && (!finite(m_webRotation)
-            || !std::isfinite(m_physicalIntensity)
-            || !std::isfinite(m_illuminanceDistance)
-            || !std::isfinite(m_lampColorTemperature)
-            || !std::isfinite(m_extendedLightLength)
-            || !std::isfinite(m_extendedLightWidth)
-            || !std::isfinite(m_extendedLightRadius)))
+    if (v < DRW::AC1021)
         return false;
 
     oType = kDwgClassNum;
@@ -9492,10 +8952,13 @@ bool DRW_Table::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     if (m_dxfSubclass != DxfSubclass::Table)
         return DRW_Insert::parseCode(code, reader);
 
+    // A cell value's point, double, date and object-id groups reuse codes the
+    // table itself and its proxy graphics own; only the displayed text is kept.
     if (m_dxfInCellValue
         && (code == 11 || code == 21 || code == 31 || code == 140
-            || code == 310 || code == 330))
+            || code == 310 || code == 330)) {
         return true;
+    }
 
     switch (code) {
     case 342:
@@ -10040,6 +9503,16 @@ bool DRW_Table::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
         m_semanticContentComplete = parseTableContent(
             version, &contentBuf, &contentStringBuf, &contentHandleBuf,
             parsedContent, tableBounds);
+        // parseTableContent fills columns (and any rows before the row/cell
+        // that failed) before reporting incompleteness. That grid geometry
+        // was validated against its own bounds and is still useful even
+        // when a later cell could not be decoded, so keep it regardless of
+        // m_semanticContentComplete instead of dropping it with the shell.
+        m_content = std::move(parsedContent);
+        if (m_content.m_tableStyleHandle != 0)
+            m_tableStyleHandle = m_content.m_tableStyleHandle;
+        else
+            m_tableStyleHandle = tableStyleHandle;
         if (!m_semanticContentComplete || !contentBuf.isGood()
             || !contentStringBuf.isGood() || !contentHandleBuf.isGood()) {
             // The frame, entity prefix, and common handles remain valid. Keep
@@ -10051,11 +9524,6 @@ bool DRW_Table::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
         *buf = contentBuf;
         *sBuf = contentStringBuf;
         hBuff = contentHandleBuf;
-        m_content = std::move(parsedContent);
-        if (m_content.m_tableStyleHandle != 0)
-            m_tableStyleHandle = m_content.m_tableStyleHandle;
-        else
-            m_tableStyleHandle = tableStyleHandle;
         if (!buf->isGood() || !sBuf->isGood() || !hBuff.isGood())
             return fail();
         if (!m_semanticContentComplete) {
@@ -10199,6 +9667,17 @@ bool DRW_Table::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
         return fail();
     m_content.m_tableStyleHandle = m_tableStyleHandle;
     m_semanticContentComplete = true;
+    // Decode the cell grid on independent cursors, as the R2010+ path does for
+    // TABLECONTENT. Everything read so far (base point, block record, owned
+    // attributes, grid geometry, table style) is validated, so a cell this
+    // reader cannot decode costs the semantic grid and nothing else: the
+    // anonymous *T block that the INSERT part refers to still draws the table.
+    // A failing cell used to invalidate the shared cursors, and the closing
+    // isGood() check then rejected the whole entity, which fails the block
+    // that owns it. The cursors are adopted only when the whole grid decoded.
+    dwgBuffer contentBuf = buf->forkIndependent();
+    dwgBuffer contentStringBuf = sBuf->forkIndependent();
+    dwgBuffer contentHandleBuf = hBuff.forkIndependent();
     // For <=AC1018 (R2000/R2004) there is no separate R2007+ string stream:
     // DRW_Entity::parseDwg only seeks sBuf when version > AC1018 (see the
     // `strBuf != NULL && version > DRW::AC1018` guard there), so legacy cell
@@ -10206,7 +9685,7 @@ bool DRW_Table::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
     // text from the wrong position and desync `buf`.  Pass nullptr so the
     // cell readers' `textBuf = strBuf ? strBuf : buf` falls back to the
     // inline `buf`.  R2007 (AC1021) keeps the separate sBuf stream.
-    dwgBuffer *cellStrBuf = (version > DRW::AC1018) ? sBuf : nullptr;
+    dwgBuffer *cellStrBuf = (version > DRW::AC1018) ? &contentStringBuf : nullptr;
     TableDwgBounds tableBounds;
     tableBounds.bodyEndBit = bodyEndBit;
     tableBounds.stringEndBit = cellStrBuf == nullptr
@@ -10214,7 +9693,8 @@ bool DRW_Table::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
     tableBounds.handleEndBit = handleEndBit;
     for (std::uint32_t row = 0; row < rows && m_semanticContentComplete; ++row) {
         for (std::uint32_t column = 0; column < columns; ++column) {
-            if (!parseR2007TableCell(version, buf, cellStrBuf, &hBuff,
+            if (!parseR2007TableCell(version, &contentBuf, cellStrBuf,
+                                     &contentHandleBuf,
                                      m_content.m_rows[row].m_cells[column],
                                      &m_content.m_subrecordRanges,
                                      tableBounds)) {
@@ -10226,10 +9706,21 @@ bool DRW_Table::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
 
     if (m_semanticContentComplete)
         m_semanticContentComplete = skipR2007TableOverrides(
-            version, buf, cellStrBuf, &hBuff, &m_content.m_subrecordRanges,
-            tableBounds);
-    if (!m_semanticContentComplete)
+            version, &contentBuf, cellStrBuf, &contentHandleBuf,
+            &m_content.m_subrecordRanges, tableBounds);
+    if (m_semanticContentComplete
+        && (!contentBuf.isGood()
+            || (cellStrBuf != nullptr && !contentStringBuf.isGood())
+            || !contentHandleBuf.isGood()))
+        m_semanticContentComplete = false;
+    if (m_semanticContentComplete) {
+        *buf = contentBuf;
+        if (cellStrBuf != nullptr)
+            *sBuf = contentStringBuf;
+        hBuff = contentHandleBuf;
+    } else {
         DRW_DBG("R2007 TABLE cell parse incomplete; anonymous block insert kept\n");
+    }
 
     if (!buf->isGood() || !sBuf->isGood() || !hBuff.isGood())
         return fail();
@@ -10644,7 +10135,7 @@ bool DRW_LWPolyline::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_
 bool DRW_MLine::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     switch (code) {
     case 2:
-        styleName = reader->getString();
+        styleName = reader->getUtf8String();
         break;
     case 340:
         styleHandle = static_cast<std::uint32_t>(reader->getHandleString());
@@ -11310,9 +10801,10 @@ bool DRW_Underlay::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t 
     if (!DRW_Entity::parseDwgEntHandle(version, &handleProbe, true,
                                        handleEndBit))
         return fail();
+    // The definition follows the common entity handles in every version: R13
+    // and R14 keep both behind the data of the same record.
     std::uint32_t parsedDefinitionHandle = 0;
-    if (version > DRW::AC1014
-        && proxyEntityHasBits(handleProbe, handleEndBit, 16)) {
+    if (proxyEntityHasBits(handleProbe, handleEndBit, 16)) {
         dwgHandle defH;
         if (!readBoundedDwgHandle(handleProbe, handleEndBit, handle, true,
                                   defH))
@@ -12097,12 +11589,9 @@ DRW_Attrib::DRW_Attrib(const DRW_Attrib& o)
       lockPosition(o.lockPosition), attVersion(o.attVersion),
       m_attributeType(o.m_attributeType),
       keepDuplicateRecords(o.keepDuplicateRecords),
-      mtext(o.mtext ? std::make_unique<DRW_MText>(*o.mtext) : nullptr) {
-    // Subclass routing is parser state, not persisted ATTRIB data.  A copied
-    // model must begin a fresh DXF subclass walk.
-    dxfInAttributeSubclass = false;
-    copyExtDataFrom(o);
-}
+      mtext(o.mtext ? std::make_unique<DRW_MText>(*o.mtext) : nullptr),
+      dxfInAttributeSubclass(o.dxfInAttributeSubclass),
+      dxfEmbeddedMarker(o.dxfEmbeddedMarker) {}
 DRW_Attrib& DRW_Attrib::operator=(const DRW_Attrib& o) {
     if (this != &o) {
         DRW_Text::operator=(o);
@@ -12114,116 +11603,17 @@ DRW_Attrib& DRW_Attrib::operator=(const DRW_Attrib& o) {
         m_attributeType = o.m_attributeType;
         keepDuplicateRecords = o.keepDuplicateRecords;
         mtext = o.mtext ? std::make_unique<DRW_MText>(*o.mtext) : nullptr;
-        // Do not retain the destination parser's subclass mode after an
-        // assignment; the copied model starts a fresh DXF walk.
-        dxfInAttributeSubclass = false;
-        copyExtDataFrom(o);
+        dxfInAttributeSubclass = o.dxfInAttributeSubclass;
+        dxfEmbeddedMarker = o.dxfEmbeddedMarker;
     }
     return *this;
 }
 DRW_Attrib::DRW_Attrib(DRW_Attrib&&) noexcept = default;
 DRW_Attrib& DRW_Attrib::operator=(DRW_Attrib&&) noexcept = default;
 
-DRW_Insert::DRW_Insert(const DRW_Insert& o): DRW_Point(o),
-    name(o.name), xscale(o.xscale), yscale(o.yscale), zscale(o.zscale),
-    angle(o.angle), colcount(o.colcount), rowcount(o.rowcount),
-    colspace(o.colspace), rowspace(o.rowspace), blockRecH(o.blockRecH),
-    seqendH(o.seqendH), attribHandles(o.attribHandles) {
-    eType = DRW::INSERT;
-    for (const auto& attribute : o.attlist)
-        attlist.push_back(
-            attribute ? std::make_shared<DRW_Attrib>(*attribute) : nullptr);
-    clearParserCursor();
-}
-DRW_Insert& DRW_Insert::operator=(const DRW_Insert& o) {
-    if (this != &o) {
-        DRW_Point::operator=(o);
-        eType = DRW::INSERT;
-        name = o.name;
-        xscale = o.xscale;
-        yscale = o.yscale;
-        zscale = o.zscale;
-        angle = o.angle;
-        colcount = o.colcount;
-        rowcount = o.rowcount;
-        colspace = o.colspace;
-        rowspace = o.rowspace;
-        blockRecH = o.blockRecH;
-        seqendH = o.seqendH;
-        attribHandles = o.attribHandles;
-        attlist.clear();
-        for (const auto& attribute : o.attlist)
-            attlist.push_back(
-                attribute ? std::make_shared<DRW_Attrib>(*attribute) : nullptr);
-        clearParserCursor();
-    }
-    return *this;
-}
-DRW_Insert::DRW_Insert(DRW_Insert&&) noexcept = default;
-DRW_Insert& DRW_Insert::operator=(DRW_Insert&&) noexcept = default;
-
-DRW_HatchLoop::DRW_HatchLoop(const DRW_HatchLoop& rhs)
-    : type(rhs.type), numedges(rhs.numedges),
-      objlist(cloneHatchBoundaryEntities(rhs.objlist)),
-      m_boundaryHandles(rhs.m_boundaryHandles) {}
-
-DRW_HatchLoop& DRW_HatchLoop::operator=(const DRW_HatchLoop& rhs) {
-    if (this != &rhs) {
-        auto copies = cloneHatchBoundaryEntities(rhs.objlist);
-        type = rhs.type;
-        numedges = rhs.numedges;
-        m_boundaryHandles = rhs.m_boundaryHandles;
-        objlist.swap(copies);
-    }
-    return *this;
-}
-
-DRW_Hatch::DRW_Hatch(const DRW_Hatch& rhs)
-    : DRW_Point(rhs), name(rhs.name), solid(rhs.solid),
-      associative(rhs.associative), hstyle(rhs.hstyle),
-      hpattern(rhs.hpattern), doubleflag(rhs.doubleflag),
-      loopsnum(rhs.loopsnum), angle(rhs.angle), scale(rhs.scale),
-      deflines(rhs.deflines), pixelSize(rhs.pixelSize),
-      patternLines(rhs.patternLines), looplist(cloneHatchLoops(rhs.looplist)),
-      isGradient(rhs.isGradient), gradReserved(rhs.gradReserved),
-      gradAngle(rhs.gradAngle), gradShift(rhs.gradShift),
-      singleColor(rhs.singleColor), gradTint(rhs.gradTint),
-      gradName(rhs.gradName), gradColors(rhs.gradColors),
-      seedPoints(rhs.seedPoints) {
-    eType = rhs.eType;
-    clearParserState();
-}
-
-DRW_Hatch& DRW_Hatch::operator=(const DRW_Hatch& rhs) {
-    if (this != &rhs) {
-        auto copies = cloneHatchLoops(rhs.looplist);
-        DRW_Point::operator=(rhs);
-        eType = rhs.eType;
-        name = rhs.name;
-        solid = rhs.solid;
-        associative = rhs.associative;
-        hstyle = rhs.hstyle;
-        hpattern = rhs.hpattern;
-        doubleflag = rhs.doubleflag;
-        loopsnum = rhs.loopsnum;
-        angle = rhs.angle;
-        scale = rhs.scale;
-        deflines = rhs.deflines;
-        pixelSize = rhs.pixelSize;
-        patternLines = rhs.patternLines;
-        looplist.swap(copies);
-        isGradient = rhs.isGradient;
-        gradReserved = rhs.gradReserved;
-        gradAngle = rhs.gradAngle;
-        gradShift = rhs.gradShift;
-        singleColor = rhs.singleColor;
-        gradTint = rhs.gradTint;
-        gradName = rhs.gradName;
-        gradColors = rhs.gradColors;
-        seedPoints = rhs.seedPoints;
-        clearParserState();
-    }
-    return *this;
+bool DRW_Attrib::hasAmbiguousLegacyEmbeddedXData() const {
+    return dxfEmbeddedMarker == EmbeddedDxfMarker::Legacy100
+        && mtext != nullptr && !mtext->extData.empty();
 }
 
 DRW_GeoPositionMarker::~DRW_GeoPositionMarker() = default;
@@ -12235,10 +11625,8 @@ DRW_GeoPositionMarker::DRW_GeoPositionMarker(
       m_textAlignment(o.m_textAlignment),
       m_enableFrameText(o.m_enableFrameText),
       mtext(o.mtext ? std::make_unique<DRW_MText>(*o.mtext) : nullptr),
-      m_dxfDouble40Count(0),
-      m_dxfBool290Count(0) {
-    copyExtDataFrom(o);
-}
+      m_dxfDouble40Count(o.m_dxfDouble40Count),
+      m_dxfBool290Count(o.m_dxfBool290Count) {}
 DRW_GeoPositionMarker& DRW_GeoPositionMarker::operator=(
     const DRW_GeoPositionMarker& o) {
     if (this != &o) {
@@ -12252,12 +11640,8 @@ DRW_GeoPositionMarker& DRW_GeoPositionMarker::operator=(
         m_textAlignment = o.m_textAlignment;
         m_enableFrameText = o.m_enableFrameText;
         mtext = o.mtext ? std::make_unique<DRW_MText>(*o.mtext) : nullptr;
-        // These counters only disambiguate repeated DXF group codes while a
-        // record is being parsed; assignment must not inherit either the
-        // source's completed walk or the destination's prior walk.
-        m_dxfDouble40Count = 0;
-        m_dxfBool290Count = 0;
-        copyExtDataFrom(o);
+        m_dxfDouble40Count = o.m_dxfDouble40Count;
+        m_dxfBool290Count = o.m_dxfBool290Count;
     }
     return *this;
 }
@@ -12363,7 +11747,7 @@ static bool parseEmbeddedMTextEntityMode(DRW::Version version, dwgBuffer *buf,
 
 static bool parseEmbeddedMTextDwgFields(
     DRW::Version version, dwgBuffer *buf, dwgBuffer *sBuf,
-    DRW_MText& mtext, EmbeddedMTextHandleInfo& info,
+    DRW_MText& mtext, EmbeddedMTextHandleInfo& info, EmbeddedMTextForm form,
     std::uint64_t bodyEndBit, std::uint64_t stringEndBit) {
     if (!parseEmbeddedMTextEntityMode(version, buf, bodyEndBit, info, mtext))
         return false;
@@ -12375,22 +11759,21 @@ static bool parseEmbeddedMTextDwgFields(
     mtext.angle = atan2(mtext.secPoint.y, mtext.secPoint.x) * ARAD;
     if (!readBoundedBitDouble(*buf, bodyEndBit, mtext.widthscale))
         return false;
-    if (version > DRW::AC1018) {
-        double ignoredRectangleHeight = 0.0;
-        if (!readBoundedBitDouble(*buf, bodyEndBit,
-                                  ignoredRectangleHeight))
-            return false;
-    }
+    // The writer puts these three back where they came from, so keep them:
+    // an annotative MTEXT has no R2018 block to repeat them in.
+    if (version > DRW::AC1018
+        && !readBoundedBitDouble(*buf, bodyEndBit, mtext.m_r2018RectHeight))
+        return false;
     if (!readBoundedBitDouble(*buf, bodyEndBit, mtext.height))
         return false;
     std::uint16_t textgen = 0;
     std::uint16_t alignH = 0;
-    double ignoredExtentsHeight = 0.0;
-    double ignoredExtentsWidth = 0.0;
     if (!readBoundedBitShort(*buf, bodyEndBit, textgen)
         || !readBoundedBitShort(*buf, bodyEndBit, alignH)
-        || !readBoundedBitDouble(*buf, bodyEndBit, ignoredExtentsHeight)
-        || !readBoundedBitDouble(*buf, bodyEndBit, ignoredExtentsWidth))
+        || !readBoundedBitDouble(*buf, bodyEndBit,
+                                 mtext.m_r2018ExtentsHeight)
+        || !readBoundedBitDouble(*buf, bodyEndBit,
+                                 mtext.m_r2018ExtentsWidth))
         return false;
     mtext.textgen = textgen;
     mtext.alignH = static_cast<DRW_Text::HAlign>(alignH);
@@ -12398,51 +11781,53 @@ static bool parseEmbeddedMTextDwgFields(
         return false;
 
     if (version > DRW::AC1014) {
-        std::uint16_t ignoredLineSpacingStyle = 0;
         bool ignoredLineSpacingUnknown = false;
         if (!readBoundedBitShort(*buf, bodyEndBit,
-                                 ignoredLineSpacingStyle)
+                                 mtext.linespacingStyle)
             || !readBoundedBitDouble(*buf, bodyEndBit, mtext.interlin)
             || !readBoundedBit(*buf, bodyEndBit,
                                ignoredLineSpacingUnknown))
             return false;
+        mtext.alignV = static_cast<DRW_Text::VAlign>(mtext.linespacingStyle);
     }
     if (version > DRW::AC1015) {
         if (!readBoundedBitLong(*buf, bodyEndBit, mtext.m_backgroundFlags))
             return false;
         if ((mtext.m_backgroundFlags & 0x01)
             || (version >= DRW::AC1032 && (mtext.m_backgroundFlags & 0x10))) {
-            // getCmColor answers an RGB background with the index 256 -- the
-            // ByLayer sentinel -- and hands the real colour back through
-            // rgb24, which this call used to discard. Now that group 421 has
-            // a member of its own, writing 63 without it would put ByLayer in
-            // the file for every true-colour background a DWG carries.
             std::uint32_t backgroundColor = 0;
-            std::int32_t backgroundRgb = 0;
-            bool backgroundHasRgb = false;
             if (!readBoundedBitDouble(*buf, bodyEndBit,
                                       mtext.m_backgroundScale)
                 || !readBoundedCmColor(*buf, sBuf, bodyEndBit, version,
-                                       backgroundColor, &backgroundRgb,
-                                       &backgroundHasRgb,
+                                       backgroundColor, nullptr, nullptr,
                                        nullptr, nullptr, stringEndBit)
                 || !readBoundedBitLong(*buf, bodyEndBit,
                                        mtext.m_backgroundTransparency))
                 return false;
             mtext.m_backgroundColor = static_cast<int>(backgroundColor);
-            mtext.m_backgroundColorTrue =
-                backgroundHasRgb ? (backgroundRgb & 0xFFFFFF) : -1;
         }
     }
 
     if (version >= DRW::AC1032) {
         mtext.m_r2018ColumnHeights.clear();
         if (!readBoundedBit(*buf, bodyEndBit,
-                            mtext.m_r2018IsNotAnnotative)
-            || !readBoundedBit(*buf, bodyEndBit,
-                               mtext.m_r2018ReallyLocked))
+                            mtext.m_r2018IsNotAnnotative))
             return false;
         info.m_hasR2018AppIdHandle = mtext.m_r2018IsNotAnnotative;
+        if (form == EmbeddedMTextForm::Short) {
+            if (!readBoundedBit(*buf, bodyEndBit,
+                                mtext.m_r2018ReallyLocked))
+                return false;
+        } else if (mtext.m_r2018IsNotAnnotative) {
+            // Where the block repeats a field read above, that one stays.
+            DwgMTextR2018Block block;
+            if (!readBoundedDwgMTextR2018Block(*buf, bodyEndBit, block))
+                return false;
+            block.m_rectHeight = mtext.m_r2018RectHeight;
+            block.m_extentsWidth = mtext.m_r2018ExtentsWidth;
+            block.m_extentsHeight = mtext.m_r2018ExtentsHeight;
+            storeDwgMTextR2018Block(std::move(block), mtext);
+        }
     }
 
     std::uint16_t annotativeSize = 0;
@@ -12471,7 +11856,7 @@ static bool parseEmbeddedMTextDwgFields(
 
 static bool parseEmbeddedMTextDwg(
     DRW::Version version, dwgBuffer *buf, dwgBuffer *sBuf,
-    DRW_MText& mtext, EmbeddedMTextHandleInfo& info,
+    DRW_MText& mtext, EmbeddedMTextHandleInfo& info, EmbeddedMTextForm form,
     std::uint64_t bodyEndBit, std::uint64_t stringEndBit) {
     if (buf == nullptr || sBuf == nullptr || !buf->isGood()
         || !sBuf->isGood())
@@ -12499,7 +11884,7 @@ static bool parseEmbeddedMTextDwg(
         stringProbe = separateStringProbe.get();
     }
     if (!parseEmbeddedMTextDwgFields(version, &bodyProbe, stringProbe,
-                                     mtext, info, bodyEndBit,
+                                     mtext, info, form, bodyEndBit,
                                      stringEndBit))
         return false;
 
@@ -12656,7 +12041,8 @@ static bool consumeEmbeddedMTextHandles(
 }
 
 static bool encodeEmbeddedMTextEntityMode(DRW::Version version, dwgBufferW *buf,
-                                          const DRW_MText& mtext) {
+                                          const DRW_MText& mtext,
+                                          bool hasOwnerHandle) {
     if (version < DRW::AC1032)
         return false;
 
@@ -12665,7 +12051,7 @@ static bool encodeEmbeddedMTextEntityMode(DRW::Version version, dwgBufferW *buf,
     if (mtext.reactorHandles.size()
         > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
         return false;
-    buf->put2Bits(mtext.parentHandle == DRW::NoHandle ? 2 : 0);
+    buf->put2Bits(hasOwnerHandle ? 0 : 2);
     buf->putBitLong(static_cast<std::int32_t>(mtext.reactorHandles.size()));
     buf->putBit(mtext.xDictHandle == 0 ? 1 : 0);
     buf->putBit(mtext.hasDataStorageBinaryData() ? 1 : 0);
@@ -12700,10 +12086,19 @@ static bool encodeEmbeddedMTextEntityMode(DRW::Version version, dwgBufferW *buf,
     return true;
 }
 
+// parentLayer and parentStyle are the handles the owning ATTRIB / ATTDEF
+// writes for itself; the embedded MTEXT falls back to them, and from there to
+// the writer's layer "0" and text style Standard.
 static bool encodeEmbeddedMTextDwg(DRW::Version version, dwgBufferW *buf,
                                    dwgBufferW *strBuf, dwgBufferW *handleBuf,
-                                   const DRW_MText& mtext) {
-    if (!encodeEmbeddedMTextEntityMode(version, buf, mtext))
+                                   const DRW_MText& mtext,
+                                   EmbeddedMTextForm form,
+                                   std::uint32_t parentLayer = 0,
+                                   std::uint32_t parentStyle = 0) {
+    // AutoCAD always stores an owner handle here, null when there is none.
+    const bool hasOwnerHandle = form == EmbeddedMTextForm::Full
+        || mtext.parentHandle != DRW::NoHandle;
+    if (!encodeEmbeddedMTextEntityMode(version, buf, mtext, hasOwnerHandle))
         return false;
 
     buf->put3BitDouble(mtext.basePoint);
@@ -12718,7 +12113,7 @@ static bool encodeEmbeddedMTextDwg(DRW::Version version, dwgBufferW *buf,
     buf->putBitDouble(mtext.m_r2018ExtentsWidth);
     (strBuf ? strBuf : buf)->putVariableText(version, mtext.text);
 
-    buf->putBitShort(0);                    // linespacing style
+    buf->putBitShort(mtext.linespacingStyle);
     buf->putBitDouble(mtext.interlin);
     buf->putBit(0);
     buf->putBitLong(mtext.m_backgroundFlags);
@@ -12730,7 +12125,20 @@ static bool encodeEmbeddedMTextDwg(DRW::Version version, dwgBufferW *buf,
     }
 
     buf->putBit(mtext.m_r2018IsNotAnnotative ? 1 : 0);
-    buf->putBit(mtext.m_r2018ReallyLocked ? 1 : 0);
+    if (form == EmbeddedMTextForm::Short) {
+        buf->putBit(mtext.m_r2018ReallyLocked ? 1 : 0);
+    } else if (mtext.m_r2018IsNotAnnotative) {
+        // The block repeats fields written above. Take them from there, so an
+        // MTEXT that never had the block, or was edited since it was read,
+        // still gets a consistent one.
+        DwgMTextR2018Block block = dwgMTextR2018BlockOf(mtext);
+        block.m_attachment = mtext.textgen;
+        block.m_xAxisDir = mtext.secPoint;
+        block.m_insertionPoint = mtext.basePoint;
+        block.m_rectWidth = mtext.widthscale;
+        if (!putDwgMTextR2018Block(buf, block))
+            return false;
+    }
 
     if (mtext.m_r2018AnnotativeData.size() > std::numeric_limits<std::uint16_t>::max())
         return false;
@@ -12742,7 +12150,9 @@ static bool encodeEmbeddedMTextDwg(DRW::Version version, dwgBufferW *buf,
     }
 
     dwgBufferW *hb = handleBuf ? handleBuf : buf;
-    if (mtext.parentHandle != DRW::NoHandle)
+    if (form == EmbeddedMTextForm::Full)
+        putDwgReference(hb, DRW::DwgSoftPointer, mtext.parentHandle);
+    else if (hasOwnerHandle)
         putHardPointerHandle(hb, mtext.parentHandle);
     for (const std::uint32_t reactor : mtext.reactorHandles)
         putHardPointerHandle(hb, reactor);
@@ -12750,8 +12160,10 @@ static bool encodeEmbeddedMTextDwg(DRW::Version version, dwgBufferW *buf,
         putHardPointerHandle(hb, mtext.xDictHandle);
     if (mtext.hasDwgAcDbColorHandle())
         putHardPointerHandle(hb, mtext.dwgAcDbColorHandle());
+    if (parentLayer == 0)
+        parentLayer = 0x12;
     putHardPointerHandle(hb, mtext.dwgLayerHandle() == 0
-                              ? 0x12 : mtext.dwgLayerHandle());
+                              ? parentLayer : mtext.dwgLayerHandle());
     if (mtext.dwgLinetypeHandle() != 0 || mtext.lineType.empty())
         putHardPointerHandle(hb, mtext.dwgLinetypeHandle());
     if (mtext.material != DRW::MaterialByLayer)
@@ -12766,12 +12178,229 @@ static bool encodeEmbeddedMTextDwg(DRW::Version version, dwgBufferW *buf,
         putHardPointerHandle(hb, mtext.faceVisualStyleHandle);
     if (mtext.edgeVisualStyleHandle != 0)
         putHardPointerHandle(hb, mtext.edgeVisualStyleHandle);
-    putHardPointerHandle(hb, (mtext.styleH.ref == 0) ? 0x13 : mtext.styleH.ref);
-    if (mtext.m_r2018IsNotAnnotative)
-        putHardPointerHandle(hb, (mtext.m_r2018AppIdHandle == 0) ? 0x14 : mtext.m_r2018AppIdHandle);
+    if (parentStyle == 0)
+        parentStyle = 0x13;
+    putHardPointerHandle(hb, (mtext.styleH.ref == 0) ? parentStyle
+                                                      : mtext.styleH.ref);
+    if (mtext.m_r2018IsNotAnnotative) {
+        // AutoCAD leaves the registered application of an attribute's MTEXT
+        // null.
+        const bool defaultsToAcad = mtext.m_r2018AppIdHandle == 0
+            && form == EmbeddedMTextForm::Short;
+        putHardPointerHandle(hb, defaultsToAcad ? 0x14
+                                                : mtext.m_r2018AppIdHandle);
+    }
     if (!mtext.m_r2018AnnotativeData.empty())
         putHardPointerHandle(hb, (mtext.m_r2018AnnotativeAppHandle == 0)
                                   ? 0x14 : mtext.m_r2018AnnotativeAppHandle);
+    return true;
+}
+
+// What follows the attribute type in an ATTRIB or ATTDEF.
+struct DwgAttributeTail {
+    std::unique_ptr<DRW_MText> m_mtext;
+    EmbeddedMTextHandleInfo m_embeddedHandles;
+    EmbeddedMTextForm m_embeddedForm = EmbeddedMTextForm::Full;
+    UTF8STRING m_tag;
+    std::uint16_t m_fieldLength = 0;
+    std::uint8_t m_attribFlags = 0;
+    bool m_lockPosition = false;
+    UTF8STRING m_prompt;
+};
+
+// Everything an ATTRIB and an ATTDEF hold between the common entity data and
+// the handle stream.
+struct DwgAttributeBody {
+    DwgTextBodyData m_text;
+    std::uint8_t m_attVersion = 0;
+    std::uint8_t m_attributeType = 1;
+    DwgAttributeTail m_tail;
+};
+
+bool readBoundedDwgAttributeTail(
+    DRW::Version version, dwgBuffer& body, dwgBuffer& strings,
+    std::uint64_t bodyEndBit, std::uint64_t stringStartBit,
+    std::uint64_t stringEndBit, bool isAttdef, bool multiLine,
+    EmbeddedMTextForm form, DwgAttributeTail& tail) {
+    if (multiLine) {
+        tail.m_mtext = std::make_unique<DRW_MText>();
+        tail.m_embeddedForm = form;
+        if (!parseEmbeddedMTextDwg(version, &body, &strings, *tail.m_mtext,
+                                   tail.m_embeddedHandles, form, bodyEndBit,
+                                   stringEndBit))
+            return false;
+    }
+
+    const bool hasStrings = version <= DRW::AC1018
+        || stringStartBit < stringEndBit;
+    if (hasStrings && !readBoundedVariableText(strings, stringEndBit, version,
+                                               tail.m_tag))
+        return false;
+    if (!readBoundedBitShort(body, bodyEndBit, tail.m_fieldLength)
+        || !readBoundedRawChar8(body, bodyEndBit, tail.m_attribFlags))
+        return false;
+    // lockPosition (DXF 280) is a bit in R2007+ DWG data.
+    if (version >= DRW::AC1021
+        && !readBoundedBit(body, bodyEndBit, tail.m_lockPosition))
+        return false;
+
+    if (isAttdef) {
+        // An R2010+ ATTDEF repeats the version byte before its prompt.
+        // LibreCAD used to leave it out, so read it only when the body has
+        // room for it.
+        std::uint8_t repeatedVersion = 0;
+        if (version >= DRW::AC1024 && form == EmbeddedMTextForm::Full
+            && bodyEndBit - currentDwgBit(&body) >= 8
+            && !readBoundedRawChar8(body, bodyEndBit, repeatedVersion))
+            return false;
+        if (hasStrings && !readBoundedVariableText(strings, stringEndBit,
+                                                   version, tail.m_prompt))
+            return false;
+    }
+    return body.isGood() && strings.isGood()
+        && currentDwgBit(&body) <= bodyEndBit;
+}
+
+bool readBoundedDwgAttributeBody(
+    DRW::Version version, dwgBuffer& body, dwgBuffer& strings,
+    std::uint64_t bodyEndBit, std::uint64_t stringStartBit,
+    std::uint64_t stringEndBit, bool isAttdef, DwgAttributeBody& data) {
+    if (!readBoundedDwgTextBody(version, body, strings, bodyEndBit,
+                                stringStartBit, stringEndBit, data.m_text))
+        return false;
+    // R2010+ ATTRIB version follows the common TEXT data. R2018 adds the
+    // attribute type immediately after it.
+    if (version >= DRW::AC1024
+        && !readBoundedRawChar8(body, bodyEndBit, data.m_attVersion))
+        return false;
+    if (version >= DRW::AC1032
+        && !readBoundedRawChar8(body, bodyEndBit, data.m_attributeType))
+        return false;
+
+    const bool multiLine = version >= DRW::AC1032
+        && data.m_attributeType != 0 && data.m_attributeType != 1;
+    if (!multiLine)
+        return readBoundedDwgAttributeTail(
+            version, body, strings, bodyEndBit, stringStartBit, stringEndBit,
+            isAttdef, false, EmbeddedMTextForm::Full, data.m_tail);
+
+    // A multi-line attribute is in AutoCAD's form unless only the form of
+    // older LibreCAD files accounts for the whole body: both writers end the
+    // body right before the string stream, give or take the padding to a
+    // byte. The streams are separate here, the embedded MTEXT is R2018 only.
+    struct Attempt {
+        dwgBuffer m_body;
+        dwgBuffer m_strings;
+        DwgAttributeTail m_tail;
+        bool m_read = false;
+        bool m_fits = false;
+    };
+    const auto read = [&](EmbeddedMTextForm form) {
+        Attempt attempt{body.forkIndependent(), strings.forkIndependent(),
+                        DwgAttributeTail{}};
+        attempt.m_read = readBoundedDwgAttributeTail(
+            version, attempt.m_body, attempt.m_strings, bodyEndBit,
+            stringStartBit, stringEndBit, isAttdef, true, form,
+            attempt.m_tail);
+        attempt.m_fits = attempt.m_read
+            && bodyEndBit - currentDwgBit(&attempt.m_body) < 8;
+        return attempt;
+    };
+    const auto accept = [&](Attempt& attempt) {
+        body = attempt.m_body;
+        strings = attempt.m_strings;
+        data.m_tail = std::move(attempt.m_tail);
+        return true;
+    };
+    Attempt full = read(EmbeddedMTextForm::Full);
+    if (full.m_fits)
+        return accept(full);
+    Attempt legacy = read(EmbeddedMTextForm::Short);
+    if (legacy.m_fits)
+        return accept(legacy);
+    return full.m_read && accept(full);
+}
+
+// The attribute's own text style comes before what its embedded MTEXT refers
+// to; older LibreCAD files have the two the other way round.
+bool readBoundedDwgAttributeHandles(
+    DRW::Version version, dwgBuffer& handles, std::uint64_t handleEndBit,
+    DwgAttributeTail& tail, dwgHandle& styleH) {
+    const bool embeddedFirst = tail.m_mtext != nullptr
+        && tail.m_embeddedForm == EmbeddedMTextForm::Short;
+    if (embeddedFirst
+        && !consumeEmbeddedMTextHandles(version, &handles,
+                                        tail.m_embeddedHandles,
+                                        tail.m_mtext.get(), handleEndBit))
+        return false;
+    if (!readBoundedDwgHandle(handles, handleEndBit, 0, false, styleH))
+        return false;
+    if (tail.m_mtext != nullptr && !embeddedFirst
+        && !consumeEmbeddedMTextHandles(version, &handles,
+                                        tail.m_embeddedHandles,
+                                        tail.m_mtext.get(), handleEndBit))
+        return false;
+    return handles.isGood();
+}
+
+// Writes what readBoundedDwgAttributeBody reads, always in AutoCAD's form.
+// prompt is null for an ATTRIB. The handles of an embedded MTEXT go to
+// embeddedHandles, for the caller to append after the text style handle.
+bool putDwgAttributeBody(DRW::Version version, dwgBufferW *buf,
+                         dwgBufferW *strBuf, const DRW_Attrib& attrib,
+                         const UTF8STRING *prompt,
+                         dwgBufferW& embeddedHandles) {
+    const std::uint8_t attributeType =
+        (attrib.m_attributeType == 0) ? 1 : attrib.m_attributeType;
+    const bool hasEmbeddedMText = version >= DRW::AC1032 && attributeType != 1;
+    if (hasEmbeddedMText && !attrib.mtext)
+        return false;
+
+    // TEXT-body section.
+    // data_flags=0: emit every optional field unconditionally (same
+    // strategy as DRW_Text::encodeDwg — simpler encoder, ~30 bytes larger).
+    buf->putRawChar8(0);                              // data_flags=0
+    buf->putRawDouble(attrib.basePoint.z);            // elevation RD
+    buf->putRawDouble(attrib.basePoint.x);            // insertion 2RD
+    buf->putRawDouble(attrib.basePoint.y);
+    buf->putDefaultDouble(attrib.basePoint.x, attrib.secPoint.x); // alignment 2DD
+    buf->putDefaultDouble(attrib.basePoint.y, attrib.secPoint.y);
+    buf->putExtrusion(attrib.extPoint, /*b_R2000_style=*/true);
+    buf->putThickness(attrib.thickness, /*b_R2000_style=*/true);
+    buf->putRawDouble(attrib.oblique);                // oblique angle RD
+    buf->putRawDouble(attrib.angle / ARAD);           // angle in radians RD
+    buf->putRawDouble(attrib.height);                 // text height RD
+    buf->putRawDouble(attrib.widthscale);             // width factor RD
+    dwgBufferW *sb = strBuf ? strBuf : buf;
+    sb->putVariableText(version, attrib.text);        // text string TV
+    buf->putBitShort(static_cast<std::uint16_t>(attrib.textgen)); // generation flags BS
+    buf->putBitShort(static_cast<std::uint16_t>(attrib.alignH));  // horiz align BS
+    buf->putBitShort(static_cast<std::uint16_t>(attrib.alignV));  // vert align BS
+
+    // AutoCAD has version 0 on multi-line attributes too.
+    if (version >= DRW::AC1024)
+        buf->putRawChar8(attrib.attVersion);
+    if (version >= DRW::AC1032)
+        buf->putRawChar8(attributeType);
+
+    if (hasEmbeddedMText
+        && !encodeEmbeddedMTextDwg(version, buf, strBuf, &embeddedHandles,
+                                   *attrib.mtext, EmbeddedMTextForm::Full,
+                                   attrib.dwgLayerHandle(),
+                                   attrib.styleH.ref))
+        return false;
+
+    sb->putVariableText(version, attrib.tag);         // tag TV
+    buf->putBitShort(static_cast<std::uint16_t>(attrib.m_fieldLength)); // fieldLen BS
+    buf->putRawChar8(attrib.attribFlags);             // flags RC
+    if (version >= DRW::AC1021)
+        buf->putBit(attrib.lockPosition ? 1 : 0);     // lock position B (R2007+)
+
+    if (prompt != nullptr) {
+        if (version >= DRW::AC1024)
+            buf->putRawChar8(attrib.attVersion);      // version RC, repeated
+        sb->putVariableText(version, *prompt);        // prompt TV
+    }
     return true;
 }
 }
@@ -12780,10 +12409,7 @@ bool DRW_GeoPositionMarker::encodeDwg(DRW::Version v, dwgBufferW *buf,
                                       std::uint32_t bs, dwgBufferW *strBuf,
                                       dwgBufferW *handleBuf) {
     (void)bs;
-    if (v < DRW::AC1027 || buf == nullptr
-        || !std::isfinite(m_position.x) || !std::isfinite(m_position.y)
-        || !std::isfinite(m_position.z) || !std::isfinite(m_radius)
-        || !std::isfinite(m_landingGap))
+    if (v < DRW::AC1027 || buf == nullptr)
         return false;
     // The embedded AcDbMTextObjectEmbedded wire form was introduced with
     // AC1032. Reject an AC1027 framed marker rather than emitting a body that
@@ -12807,7 +12433,8 @@ bool DRW_GeoPositionMarker::encodeDwg(DRW::Version v, dwgBufferW *buf,
 
     dwgBufferW embeddedHandles;
     if (m_enableFrameText
-        && !encodeEmbeddedMTextDwg(v, buf, strBuf, &embeddedHandles, *mtext))
+        && !encodeEmbeddedMTextDwg(v, buf, strBuf, &embeddedHandles, *mtext,
+                                   EmbeddedMTextForm::Short))
         return false;
     if (!encodeDwgEntHandle(v, buf, handleBuf))
         return false;
@@ -12818,21 +12445,38 @@ bool DRW_GeoPositionMarker::encodeDwg(DRW::Version v, dwgBufferW *buf,
 }
 
 bool DRW_Attrib::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
-    // Multi-line ATTRIB (R2018+, ODA spec §20.4.4): an embedded MTEXT object
-    // is introduced by the DXF subclass marker `100 / Embedded Object` (NOT
-    // `AcDbMText`).  After the marker, the standard MTEXT group codes follow
-    // (10/20/30 insertion, 11/21/31 X-axis, 40 height, 41 rect width, 71
-    // attachment point, 72 drawing direction, 1 formatted text, etc.), then
-    // the ATTRIB-specific tail (tag=2, prompt=3 for ATTDEF, flags=70,
-    // lock-position=280) which we must NOT route into the embedded MText.
-    if (code == 100) {
+    // Multi-line ATTRIB / ATTDEF (R2018+).  AutoCAD ends the AcDbAttribute
+    // groups with the attribute type (71), a flag (72) and a copy of the
+    // alignment point (11/21/31), then opens the MTEXT with the marker
+    // `101 / Embedded Object`.  From there to the XDATA, or to the end of the
+    // record, every group is the embedded object's: the AcDbMText groups
+    // 10/20/30 insertion, 40 height, 41 width, 46 defined height, 71
+    // attachment, 72 direction, 3/1 text, 7 style, 210 extrusion, 11/21/31
+    // x-axis, 50 rotation, 73/44 line spacing and the background groups.
+    // ezdxf and ACadSharp read the record the same way.  LibreCAD wrote the
+    // marker as group 100 until this was corrected; that spelling is still
+    // read.
+    if (code == 100 || code == 101) {
         const std::string sub = reader->getString();
-        if (sub == "Embedded Object" && !mtext) {
+        if (sub == "Embedded Object") {
+            // A further embedded object (ACadSharp appends the MTEXT column
+            // data this way) is not modelled: the MTEXT skips its groups.
+            if (mtext)
+                return mtext->parseCode(101, reader);
             mtext = std::make_unique<DRW_MText>();
+            // Which spelling the record had; both are read the same way.
+            dxfEmbeddedMarker = code == 101 ? EmbeddedDxfMarker::Canonical101
+                                            : EmbeddedDxfMarker::Legacy100;
             if (attVersion == 0) attVersion = 1;
+            // The marker makes the attribute multi-line even in a record that
+            // has no group 71; the DWG encoder drops the MTEXT of a type 1.
+            if (m_attributeType <= 1)
+                m_attributeType = eType == DRW::ATTDEF ? 4 : 2;
+            return true;
         }
-        dxfInAttributeSubclass = sub == "AcDbAttribute"
-            || sub == "AcDbAttributeDefinition";
+        if (code == 100)
+            dxfInAttributeSubclass = sub == "AcDbAttribute"
+                || sub == "AcDbAttributeDefinition";
         return true;
     }
     if (dxfInAttributeSubclass && !mtext) {
@@ -12848,21 +12492,23 @@ bool DRW_Attrib::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
             return true;
         }
     }
-    // Inside the embedded MText scope, route MText codes (including group 3
-    // continuation chunks) to mtext until the AcDbAttribute subclass begins;
-    // only then do codes 2/3/70/280 belong to ATTRIB / ATTDEF.
-    if (mtext && !dxfInAttributeSubclass)
-        return mtext->parseCode(code, reader);
-    if (mtext && dxfInAttributeSubclass) {
-        switch (code) {
-        case 2:    // tag (ATTRIB-specific; group 1 in MText is text body)
-        case 3:    // prompt (ATTDEF-specific)
-        case 70:   // ATTRIB flags
-        case 280:  // ATTRIB lock-position
-            break; // fall through to ATTRIB handling below
-        default:
-            return mtext->parseCode(code, reader);
+    // Past the marker everything short of XDATA goes to the embedded MTEXT,
+    // group 3 (more text) included; AutoCAD, ezdxf and LibreCAD all write the
+    // attribute's own groups before the marker.  XDATA is the ATTRIB's.
+    if (mtext && code < 1000) {
+        const bool parsed = mtext->parseCode(code, reader);
+        // No end-of-entity hook runs for an embedded MTEXT, so its rotation is
+        // settled as the groups arrive.  The last of 11/21/31 (WCS x-axis) and
+        // 50 prevails, as for MTEXT, and the other is not kept: earlier
+        // LibreCAD builds wrote a stale axis in front of the angle, and the
+        // writer emits whichever of the two is set.
+        if (!mtext->m_dxfInEmbeddedObject) {
+            if (code == 11 || code == 21)
+                mtext->updateAngle();
+            else if (code == 50)
+                mtext->secPoint = DRW_Coord{0.0, 0.0, 0.0};
         }
+        return parsed;
     }
     switch (code) {
     case 2:
@@ -12902,6 +12548,7 @@ void DRW_Attrib::resetAttribDwgState() {
     keepDuplicateRecords = 0;
     mtext.reset();
     dxfInAttributeSubclass = false;
+    dxfEmbeddedMarker = EmbeddedDxfMarker::None;
 }
 
 bool DRW_Attrib::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs){
@@ -12937,71 +12584,17 @@ bool DRW_Attrib::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs
             || currentDwgBit(sBuf) > stringEndBit))
         return fail();
 
-    DwgTextBodyData parsedText;
-    if (!readBoundedDwgTextBody(version, *buf, *sBuf, bodyEndBit,
-                                stringStartBit, stringEndBit, parsedText))
+    DwgAttributeBody parsed;
+    if (!readBoundedDwgAttributeBody(version, *buf, *sBuf, bodyEndBit,
+                                     stringStartBit, stringEndBit,
+                                     /*isAttdef=*/false, parsed)) {
+        DRW_DBG("ATTRIB payload failed\n");
         return fail();
-
-    // R2010+ ATTRIB version follows the common TEXT data. R2018 adds the
-    // attribute type immediately after it.
-    std::uint8_t parsedAttVersion = 0;
-    std::uint8_t parsedAttributeType = 1;
-    if (version >= DRW::AC1024) {
-        if (!readBoundedRawChar8(*buf, bodyEndBit, parsedAttVersion))
-            return fail();
     }
-    if (version >= DRW::AC1032) {
-        if (!readBoundedRawChar8(*buf, bodyEndBit, parsedAttributeType))
-            return fail();
-    }
-
-    bool hasEmbeddedMText = false;
-    EmbeddedMTextHandleInfo embeddedMTextHandles;
-    std::unique_ptr<DRW_MText> parsedMText;
-    if (version >= DRW::AC1032
-        && parsedAttributeType != 0 && parsedAttributeType != 1) {
-        parsedMText = std::make_unique<DRW_MText>();
-        if (!parseEmbeddedMTextDwg(version, buf, sBuf, *parsedMText,
-                                   embeddedMTextHandles, bodyEndBit,
-                                   stringEndBit)) {
-            DRW_DBG("R2018 multi-line ATTRIB payload failed\n");
-            return fail();
-        }
-        hasEmbeddedMText = true;
-    }
-
-    // ATTRIB-specific fields
-    UTF8STRING parsedTag;
-    if (version <= DRW::AC1018 || stringStartBit < stringEndBit) {
-        if (!readBoundedVariableText(*sBuf, stringEndBit, version,
-                                     parsedTag))
-            return fail();
-    }
-
-    std::uint16_t parsedFieldLength = 0;
-    std::uint8_t parsedAttribFlags = 0;
-    bool parsedLockPosition = false;
-    if (!readBoundedBitShort(*buf, bodyEndBit, parsedFieldLength)
-        || !readBoundedRawChar8(*buf, bodyEndBit, parsedAttribFlags))
-        return fail();
-
-    // lockPosition (DXF 280) appears since R2007 (AC1021) per ODA §20.4.x /
-    // ACadSharp.  Read gate lowered AC1024->AC1021 so R2007/8/9 imports keep
-    // it.  The writer emits the matching bit for AC1021 and later;
-    // parseDwgEntHandle repositions to objSize for version>AC1018 before
-    // consuming the handle stream.
-    if (version >= DRW::AC1021) {
-        if (!readBoundedBit(*buf, bodyEndBit, parsedLockPosition))
-            return fail();
-    }
-
-    if (!buf->isGood() || !sBuf->isGood())
-        return fail();
 
     /* Common Entity Handle Data */
-    // The parent ATTRIB handle stream starts at objSize. Embedded MTEXT
-    // handles follow it, so parse the parent first and consume the embedded
-    // stream from the resulting position.
+    // The parent ATTRIB handle stream starts at objSize; its text style and
+    // the handles of an embedded MTEXT follow the common ones.
     std::uint64_t handleEndBit = 0;
     if (!dwgHandleStreamEndBit(*sourceBuf, version, objSize, bs,
                                handleEndBit))
@@ -13012,40 +12605,34 @@ bool DRW_Attrib::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs
     if (!ret)
         return fail();
 
-    if (hasEmbeddedMText) {
-        if (!consumeEmbeddedMTextHandles(version, &handleProbe,
-                                            embeddedMTextHandles,
-                                            parsedMText.get(), handleEndBit))
-            return fail();
-    }
-
     dwgHandle parsedStyleH;
-    if (!readBoundedDwgHandle(handleProbe, handleEndBit, 0, false, parsedStyleH)
-        || !handleProbe.isGood() || !sBuf->isGood()
+    if (!readBoundedDwgAttributeHandles(version, handleProbe, handleEndBit,
+                                        parsed.m_tail, parsedStyleH)
+        || !sBuf->isGood()
         || currentDwgBit(buf) > bodyEndBit
         || currentDwgBit(sBuf) > stringEndBit)
         return fail();
 
     *sourceBuf = handleProbe;
-    basePoint = parsedText.basePoint;
-    secPoint = parsedText.secPoint;
-    extPoint = parsedText.extPoint;
-    thickness = parsedText.thickness;
-    oblique = parsedText.oblique;
-    angle = parsedText.angle;
-    height = parsedText.height;
-    widthscale = parsedText.widthscale;
-    text = std::move(parsedText.text);
-    textgen = parsedText.textgen;
-    alignH = parsedText.alignH;
-    alignV = parsedText.alignV;
-    attVersion = parsedAttVersion;
-    m_attributeType = parsedAttributeType;
-    mtext = std::move(parsedMText);
-    tag = std::move(parsedTag);
-    m_fieldLength = parsedFieldLength;
-    attribFlags = parsedAttribFlags;
-    lockPosition = parsedLockPosition;
+    basePoint = parsed.m_text.basePoint;
+    secPoint = parsed.m_text.secPoint;
+    extPoint = parsed.m_text.extPoint;
+    thickness = parsed.m_text.thickness;
+    oblique = parsed.m_text.oblique;
+    angle = parsed.m_text.angle;
+    height = parsed.m_text.height;
+    widthscale = parsed.m_text.widthscale;
+    text = std::move(parsed.m_text.text);
+    textgen = parsed.m_text.textgen;
+    alignH = parsed.m_text.alignH;
+    alignV = parsed.m_text.alignV;
+    attVersion = parsed.m_attVersion;
+    m_attributeType = parsed.m_attributeType;
+    mtext = std::move(parsed.m_tail.m_mtext);
+    tag = std::move(parsed.m_tail.m_tag);
+    m_fieldLength = parsed.m_tail.m_fieldLength;
+    attribFlags = parsed.m_tail.m_attribFlags;
+    lockPosition = parsed.m_tail.m_lockPosition;
     styleH = parsedStyleH;
     DRW_DBG("text style Handle: "); DRW_DBGHL(styleH.code, styleH.size, styleH.ref); DRW_DBG("\n");
     return true;
@@ -13055,91 +12642,36 @@ bool DRW_Attrib::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t 
     (void)bs;
     if (version >= DRW::AC1024 && version < DRW::AC1032 && (attVersion != 0 || mtext))
         return false;
-    const std::uint8_t attributeType = (m_attributeType == 0) ? 1 : m_attributeType;
-    const bool hasEmbeddedMText = version >= DRW::AC1032 && attributeType != 1;
-    if (hasEmbeddedMText && !mtext)
-        return false;
 
     oType = 2;  // ATTRIB class id — see dwgreader.cpp:1148
     if (!encodeDwgCommon(version, buf)) return false;
 
-    // TEXT-body section — mirrors DRW_Attrib::parseDwg.
-    // data_flags=0: emit every optional field unconditionally (same
-    // strategy as DRW_Text::encodeDwg — simpler encoder, ~30 bytes larger).
-    buf->putRawChar8(0);                              // data_flags=0
-    buf->putRawDouble(basePoint.z);                   // elevation RD
-    buf->putRawDouble(basePoint.x);                   // insertion 2RD
-    buf->putRawDouble(basePoint.y);
-    buf->putDefaultDouble(basePoint.x, secPoint.x);   // alignment 2DD
-    buf->putDefaultDouble(basePoint.y, secPoint.y);
-    buf->putExtrusion(extPoint, /*b_R2000_style=*/true);
-    buf->putThickness(thickness, /*b_R2000_style=*/true);
-    buf->putRawDouble(oblique);                       // oblique angle RD
-    buf->putRawDouble(angle / ARAD);                  // angle in radians RD
-    buf->putRawDouble(height);                        // text height RD
-    buf->putRawDouble(widthscale);                    // width factor RD
-    dwgBufferW *sb = strBuf ? strBuf : buf;
-    sb->putVariableText(version, text);               // text string TV
-    buf->putBitShort(static_cast<std::uint16_t>(textgen));  // generation flags BS
-    buf->putBitShort(static_cast<std::uint16_t>(alignH));   // horiz align BS
-    buf->putBitShort(static_cast<std::uint16_t>(alignV));   // vert align BS
-
-    if (version >= DRW::AC1024) {
-        buf->putRawChar8(hasEmbeddedMText && attVersion == 0 ? 1 : attVersion);
-    }
-    if (version >= DRW::AC1032) {
-        buf->putRawChar8(attributeType);
-    }
-
     dwgBufferW embeddedHandles;
-    if (hasEmbeddedMText) {
-        if (!encodeEmbeddedMTextDwg(version, buf, strBuf, &embeddedHandles, *mtext))
-            return false;
-    }
-
-    // ATTRIB-specific tail
-    sb->putVariableText(version, tag);                // tag TV
-    buf->putBitShort(static_cast<std::uint16_t>(m_fieldLength)); // fieldLen BS
-    buf->putRawChar8(attribFlags);                    // flags RC
-    if (version >= DRW::AC1021) {
-        buf->putBit(lockPosition ? 1 : 0);             // lock position B (R2007a+)
-    }
+    if (!putDwgAttributeBody(version, buf, strBuf, *this, /*prompt=*/nullptr,
+                             embeddedHandles))
+        return false;
 
     if (!encodeDwgEntHandle(version, buf, handleBuf)) return false;
 
-    dwgHandle sH;
-    std::uint32_t sref = (styleH.ref == 0) ? 0x13 : styleH.ref;
-    sH.code = 5;
-    sH.ref  = sref;
-    sH.size = 0;
-    if (sref != 0) { std::uint32_t t = sref; while (t != 0) { t >>= 8; ++sH.size; } }
+    dwgBufferW *sb = strBuf ? strBuf : buf;
     dwgBufferW *hb = handleBuf ? handleBuf : buf;
+    putHardPointerHandle(hb, (styleH.ref == 0) ? 0x13 : styleH.ref);
     appendBitBuffer(hb, embeddedHandles);
-    hb->putHandle(sH);
     return buf->isGood() && sb->isGood() && hb->isGood();
 }
 
 bool DRW_Attdef::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
-    switch (code) {
-    case 3:
-        // Before AcDbAttributeDefinition, group 3 is an embedded MTEXT
-        // continuation when the nested text object has begun. Once the
-        // attribute-definition subclass starts, group 3 is the ATTDEF prompt.
-        if (mtext && !dxfInAttributeSubclass)
-            return DRW_Attrib::parseCode(code, reader);
+    // Group 3 is the prompt only up to the embedded-object marker; after it
+    // the group carries MTEXT content.
+    if (code == 3 && !mtext) {
         prompt = reader->getUtf8String();
-        break;
-    default:
-        return DRW_Attrib::parseCode(code, reader);
+        return true;
     }
-    return true;
+    return DRW_Attrib::parseCode(code, reader);
 }
 
 bool DRW_Attdef::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs){
     // ATTDEF mirrors ATTRIB layout but adds a prompt string after the tag.
-    // Implementation duplicates ATTRIB::parseDwg in order to inject the
-    // prompt read at the correct offset; refactor opportunity if a third
-    // sibling appears.
     resetAttribDwgState();
     prompt.clear();
     dwgBuffer *sourceBuf = buf;
@@ -13173,69 +12705,16 @@ bool DRW_Attdef::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs
             || currentDwgBit(sBuf) > stringEndBit))
         return fail();
 
-    DwgTextBodyData parsedText;
-    if (!readBoundedDwgTextBody(version, *buf, *sBuf, bodyEndBit,
-                                stringStartBit, stringEndBit, parsedText))
+    DwgAttributeBody parsed;
+    if (!readBoundedDwgAttributeBody(version, *buf, *sBuf, bodyEndBit,
+                                     stringStartBit, stringEndBit,
+                                     /*isAttdef=*/true, parsed)) {
+        DRW_DBG("ATTDEF payload failed\n");
         return fail();
-
-    std::uint8_t parsedAttVersion = 0;
-    std::uint8_t parsedAttributeType = 1;
-    if (version >= DRW::AC1024) {
-        if (!readBoundedRawChar8(*buf, bodyEndBit, parsedAttVersion))
-            return fail();
-    }
-    if (version >= DRW::AC1032) {
-        if (!readBoundedRawChar8(*buf, bodyEndBit, parsedAttributeType))
-            return fail();
     }
 
-    bool hasEmbeddedMText = false;
-    EmbeddedMTextHandleInfo embeddedMTextHandles;
-    std::unique_ptr<DRW_MText> parsedMText;
-    if (version >= DRW::AC1032
-        && parsedAttributeType != 0 && parsedAttributeType != 1) {
-        parsedMText = std::make_unique<DRW_MText>();
-        if (!parseEmbeddedMTextDwg(version, buf, sBuf, *parsedMText,
-                                   embeddedMTextHandles, bodyEndBit,
-                                   stringEndBit)) {
-            DRW_DBG("R2018 multi-line ATTDEF payload failed\n");
-            return fail();
-        }
-        hasEmbeddedMText = true;
-    }
-
-    UTF8STRING parsedTag;
-    if (version <= DRW::AC1018 || stringStartBit < stringEndBit) {
-        if (!readBoundedVariableText(*sBuf, stringEndBit, version,
-                                     parsedTag))
-            return fail();
-    }
-
-    std::uint16_t parsedFieldLength = 0;
-    std::uint8_t parsedAttribFlags = 0;
-    bool parsedLockPosition = false;
-    if (!readBoundedBitShort(*buf, bodyEndBit, parsedFieldLength)
-        || !readBoundedRawChar8(*buf, bodyEndBit, parsedAttribFlags))
-        return fail();
-
-    // lockPosition (DXF 280) is a bit in R2007+ DWG data.
-    if (version >= DRW::AC1021) {
-        if (!readBoundedBit(*buf, bodyEndBit, parsedLockPosition))
-            return fail();
-    }
-
-    // ATTDEF prompt follows attrib body
-    UTF8STRING parsedPrompt;
-    if (version <= DRW::AC1018 || stringStartBit < stringEndBit) {
-        if (!readBoundedVariableText(*sBuf, stringEndBit, version,
-                                     parsedPrompt))
-            return fail();
-    }
-
-    if (!buf->isGood() || !sBuf->isGood())
-        return fail();
-
-    // The parent ATTDEF handle stream precedes the embedded MTEXT handles.
+    // The parent ATTDEF handle stream; its text style and the handles of an
+    // embedded MTEXT follow the common ones.
     std::uint64_t handleEndBit = 0;
     if (!dwgHandleStreamEndBit(*sourceBuf, version, objSize, bs,
                                handleEndBit))
@@ -13246,41 +12725,35 @@ bool DRW_Attdef::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs
     if (!ret)
         return fail();
 
-    if (hasEmbeddedMText) {
-        if (!consumeEmbeddedMTextHandles(version, &handleProbe,
-                                            embeddedMTextHandles,
-                                            parsedMText.get(), handleEndBit))
-            return fail();
-    }
-
     dwgHandle parsedStyleH;
-    if (!readBoundedDwgHandle(handleProbe, handleEndBit, 0, false, parsedStyleH)
-        || !handleProbe.isGood() || !sBuf->isGood()
+    if (!readBoundedDwgAttributeHandles(version, handleProbe, handleEndBit,
+                                        parsed.m_tail, parsedStyleH)
+        || !sBuf->isGood()
         || currentDwgBit(buf) > bodyEndBit
         || currentDwgBit(sBuf) > stringEndBit)
         return fail();
 
     *sourceBuf = handleProbe;
-    basePoint = parsedText.basePoint;
-    secPoint = parsedText.secPoint;
-    extPoint = parsedText.extPoint;
-    thickness = parsedText.thickness;
-    oblique = parsedText.oblique;
-    angle = parsedText.angle;
-    height = parsedText.height;
-    widthscale = parsedText.widthscale;
-    text = std::move(parsedText.text);
-    textgen = parsedText.textgen;
-    alignH = parsedText.alignH;
-    alignV = parsedText.alignV;
-    attVersion = parsedAttVersion;
-    m_attributeType = parsedAttributeType;
-    mtext = std::move(parsedMText);
-    tag = std::move(parsedTag);
-    m_fieldLength = parsedFieldLength;
-    attribFlags = parsedAttribFlags;
-    lockPosition = parsedLockPosition;
-    prompt = std::move(parsedPrompt);
+    basePoint = parsed.m_text.basePoint;
+    secPoint = parsed.m_text.secPoint;
+    extPoint = parsed.m_text.extPoint;
+    thickness = parsed.m_text.thickness;
+    oblique = parsed.m_text.oblique;
+    angle = parsed.m_text.angle;
+    height = parsed.m_text.height;
+    widthscale = parsed.m_text.widthscale;
+    text = std::move(parsed.m_text.text);
+    textgen = parsed.m_text.textgen;
+    alignH = parsed.m_text.alignH;
+    alignV = parsed.m_text.alignV;
+    attVersion = parsed.m_attVersion;
+    m_attributeType = parsed.m_attributeType;
+    mtext = std::move(parsed.m_tail.m_mtext);
+    tag = std::move(parsed.m_tail.m_tag);
+    m_fieldLength = parsed.m_tail.m_fieldLength;
+    attribFlags = parsed.m_tail.m_attribFlags;
+    lockPosition = parsed.m_tail.m_lockPosition;
+    prompt = std::move(parsed.m_tail.m_prompt);
     styleH = parsedStyleH;
     return true;
 }
@@ -13289,71 +12762,37 @@ bool DRW_Attdef::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t 
     (void)bs;
     if (version >= DRW::AC1024 && version < DRW::AC1032 && (attVersion != 0 || mtext))
         return false;
-    const std::uint8_t attributeType = (m_attributeType == 0) ? 1 : m_attributeType;
-    const bool hasEmbeddedMText = version >= DRW::AC1032 && attributeType != 1;
-    if (hasEmbeddedMText && !mtext)
-        return false;
 
     oType = 3;  // ATTDEF class id — see dwgreader.cpp:1185
     if (!encodeDwgCommon(version, buf)) return false;
 
-    // TEXT-body section — identical layout to DRW_Attrib::encodeDwg.
-    buf->putRawChar8(0);
-    buf->putRawDouble(basePoint.z);
-    buf->putRawDouble(basePoint.x);
-    buf->putRawDouble(basePoint.y);
-    buf->putDefaultDouble(basePoint.x, secPoint.x);
-    buf->putDefaultDouble(basePoint.y, secPoint.y);
-    buf->putExtrusion(extPoint, /*b_R2000_style=*/true);
-    buf->putThickness(thickness, /*b_R2000_style=*/true);
-    buf->putRawDouble(oblique);
-    buf->putRawDouble(angle / ARAD);
-    buf->putRawDouble(height);
-    buf->putRawDouble(widthscale);
-    dwgBufferW *sb = strBuf ? strBuf : buf;
-    sb->putVariableText(version, text);
-    buf->putBitShort(static_cast<std::uint16_t>(textgen));
-    buf->putBitShort(static_cast<std::uint16_t>(alignH));
-    buf->putBitShort(static_cast<std::uint16_t>(alignV));
-
-    if (version >= DRW::AC1024) {
-        buf->putRawChar8(hasEmbeddedMText && attVersion == 0 ? 1 : attVersion);
-    }
-    if (version >= DRW::AC1032) {
-        buf->putRawChar8(attributeType);
-    }
-
     dwgBufferW embeddedHandles;
-    if (hasEmbeddedMText) {
-        if (!encodeEmbeddedMTextDwg(version, buf, strBuf, &embeddedHandles, *mtext))
-            return false;
-    }
-
-    sb->putVariableText(version, tag);
-    buf->putBitShort(static_cast<std::uint16_t>(m_fieldLength)); // fieldLen BS
-    buf->putRawChar8(attribFlags);
-    if (version >= DRW::AC1021) {
-        buf->putBit(lockPosition ? 1 : 0);
-    }
-
-    // ATTDEF adds prompt between flags and handle stream
-    sb->putVariableText(version, prompt);
+    if (!putDwgAttributeBody(version, buf, strBuf, *this, &prompt,
+                             embeddedHandles))
+        return false;
 
     if (!encodeDwgEntHandle(version, buf, handleBuf)) return false;
 
-    dwgHandle sH;
-    std::uint32_t sref = (styleH.ref == 0) ? 0x13 : styleH.ref;
-    sH.code = 5;
-    sH.ref  = sref;
-    sH.size = 0;
-    if (sref != 0) { std::uint32_t t = sref; while (t != 0) { t >>= 8; ++sH.size; } }
+    dwgBufferW *sb = strBuf ? strBuf : buf;
     dwgBufferW *hb = handleBuf ? handleBuf : buf;
+    putHardPointerHandle(hb, (styleH.ref == 0) ? 0x13 : styleH.ref);
     appendBitBuffer(hb, embeddedHandles);
-    hb->putHandle(sH);
     return buf->isGood() && sb->isGood() && hb->isGood();
 }
 
 bool DRW_MText::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
+    // R2018 appends the column data of an MTEXT as `101 / Embedded Object`.
+    // That object reuses the MTEXT group codes with other meanings (10 is the
+    // x-axis, 11 the insertion point, 40 the width, 71 the column type, 73 the
+    // auto-height flag ...), so none of it may reach the fields below.  XDATA
+    // follows the object and is still the entity's.
+    if (code == 101) {
+        if (reader->getString() == "Embedded Object")
+            m_dxfInEmbeddedObject = true;
+        return true;
+    }
+    if (m_dxfInEmbeddedObject && code < 1000)
+        return true;
     switch (code) {
     case 1:
         text += reader->getString();
@@ -13385,12 +12824,8 @@ bool DRW_MText::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     case 43:
         m_r2018ExtentsHeight = reader->getDouble();
         break;
-    // Defined height, R2007+. There was no case for it anywhere in the
-    // MTEXT -> TEXT -> LINE -> POINT -> ENTITY chain, so it fell to the
-    // default and the value was gone -- on the ATTRIB/ATTDEF embedded object
-    // too, since DRW_Attrib::parseCode routes MTEXT codes through here.
     case 46:
-        m_definedHeight = reader->getDouble();
+        m_r2018RectHeight = reader->getDouble();
         break;
     case 45:
         m_backgroundScale = reader->getDouble();
@@ -13401,15 +12836,9 @@ bool DRW_MText::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     case 90:
         m_backgroundFlags = reader->getInt32();
         break;
-    // 63 is an ACI index and 421 a 24-bit true colour: two groups a file can
-    // carry at the same time, which the reference in fact calls for. Both used
-    // to land in m_backgroundColor, so whichever came last won and was then
-    // read back as the wrong kind of colour.
     case 421:
-        m_backgroundColorTrue = reader->getInt32();
-        break;
-    case 431:
-        m_backgroundColorName = reader->getUtf8String();
+        // True colour of the background fill; 63 keeps its ACI.
+        m_backgroundTrueColor = reader->getInt32();
         break;
     case 441:
         m_backgroundTransparency = reader->getInt32();
@@ -13425,14 +12854,13 @@ void DRW_MText::resetDwgState() {
     DRW_Text::resetDwgState();
     interlin = 1.0;
     linespacingStyle = 1;
-    m_definedHeight = 0.0;
     m_backgroundFlags = 0;
     m_backgroundScale = 0.0;
     m_backgroundColor = 0;
-    m_backgroundColorTrue = -1;
-    m_backgroundColorName.clear();
+    m_backgroundTrueColor = -1;
     m_backgroundTransparency = 0;
     hasXAxisVec = false;
+    m_dxfInEmbeddedObject = false;
     m_r2018IsNotAnnotative = false;
     m_r2018ReallyLocked = false;
     m_r2018Version = 0;
@@ -13526,22 +12954,7 @@ bool DRW_MText::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
     std::uint32_t parsedBackgroundColor = 0;
     std::int32_t parsedBackgroundTransparency = 0;
     bool parsedIsNotAnnotative = false;
-    std::uint16_t parsedR2018Version = 0;
-    bool parsedDefaultFlag = false;
-    std::int32_t parsedR2018Attachment = 0;
-    DRW_Coord parsedR2018XAxisDirection;
-    DRW_Coord parsedR2018InsertionPoint;
-    double parsedR2018RectangleWidth = 0.0;
-    double parsedR2018RectangleHeight = 0.0;
-    double parsedR2018ExtentsHeight = 0.0;
-    double parsedR2018ExtentsWidth = 0.0;
-    std::uint16_t parsedColumnType = 0;
-    std::int32_t parsedColumnCount = 0;
-    double parsedColumnWidth = 0.0;
-    double parsedColumnGutter = 0.0;
-    bool parsedColumnAutoHeight = false;
-    bool parsedColumnFlowReversed = false;
-    std::vector<double> parsedColumnHeights;
+    DwgMTextR2018Block parsedR2018;
 
     if (!readBoundedBitCoord(*buf, bodyEndBit, parsedBasePoint)
         || !readBoundedBitCoord(*buf, bodyEndBit, parsedExtrusion)
@@ -13591,53 +13004,8 @@ bool DRW_MText::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
             return fail();
         if (parsedIsNotAnnotative) {
             hasR2018AppId = true;
-            if (!readBoundedBitShort(*buf, bodyEndBit, parsedR2018Version)
-                || !readBoundedBit(*buf, bodyEndBit, parsedDefaultFlag)
-                || !readBoundedBitLong(*buf, bodyEndBit,
-                                       parsedR2018Attachment)
-                || !readBoundedBitCoord(*buf, bodyEndBit,
-                                        parsedR2018XAxisDirection)
-                || !readBoundedBitCoord(*buf, bodyEndBit,
-                                        parsedR2018InsertionPoint)
-                || !readBoundedBitDouble(*buf, bodyEndBit,
-                                         parsedR2018RectangleWidth)
-                || !readBoundedBitDouble(*buf, bodyEndBit,
-                                         parsedR2018RectangleHeight)
-                || !readBoundedBitDouble(*buf, bodyEndBit,
-                                         parsedR2018ExtentsHeight)
-                || !readBoundedBitDouble(*buf, bodyEndBit,
-                                         parsedR2018ExtentsWidth)
-                || !readBoundedBitShort(*buf, bodyEndBit, parsedColumnType)
-                || parsedColumnType > 2)
+            if (!readBoundedDwgMTextR2018Block(*buf, bodyEndBit, parsedR2018))
                 return fail();
-            if (parsedColumnType != 0) {
-                if (!readBoundedBitLong(*buf, bodyEndBit, parsedColumnCount)
-                    || !isValidCount(parsedColumnCount,
-                                     kMaxMTextColumnHeights)
-                    || !readBoundedBitDouble(*buf, bodyEndBit,
-                                             parsedColumnWidth)
-                    || !readBoundedBitDouble(*buf, bodyEndBit,
-                                             parsedColumnGutter)
-                    || !readBoundedBit(*buf, bodyEndBit,
-                                       parsedColumnAutoHeight)
-                    || !readBoundedBit(*buf, bodyEndBit,
-                                       parsedColumnFlowReversed))
-                    return fail();
-                if (!parsedColumnAutoHeight && parsedColumnType == 2
-                    && parsedColumnCount > 0) {
-                    if (!DRW::reserve(parsedColumnHeights,
-                                      parsedColumnCount))
-                        return fail();
-                    for (std::int32_t i = 0; i < parsedColumnCount; ++i) {
-                        double columnHeight = 0.0;
-                        if (!readBoundedBitDouble(*buf, bodyEndBit,
-                                                  columnHeight)
-                            || !std::isfinite(columnHeight))
-                            return fail();
-                        parsedColumnHeights.push_back(columnHeight);
-                    }
-                }
-            }
         }
     }
 
@@ -13653,13 +13021,7 @@ bool DRW_MText::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
         || !std::isfinite(parsedHeight)
         || !std::isfinite(ignoredExtentsHeight)
         || !std::isfinite(ignoredExtentsWidth)
-        || !std::isfinite(parsedInterlin)
-        || !finite(parsedR2018XAxisDirection)
-        || !finite(parsedR2018InsertionPoint)
-        || !std::isfinite(parsedR2018RectangleWidth)
-        || !std::isfinite(parsedR2018RectangleHeight)
-        || !std::isfinite(parsedR2018ExtentsHeight)
-        || !std::isfinite(parsedR2018ExtentsWidth))
+        || !std::isfinite(parsedInterlin))
         return fail();
 
     std::uint64_t handleEndBit = 0;
@@ -13701,23 +13063,8 @@ bool DRW_MText::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
     m_backgroundColor = static_cast<int>(parsedBackgroundColor);
     m_backgroundTransparency = parsedBackgroundTransparency;
     m_r2018IsNotAnnotative = parsedIsNotAnnotative;
-    m_r2018Version = parsedR2018Version;
-    m_r2018DefaultFlag = parsedDefaultFlag;
     m_r2018AppIdHandle = hasR2018AppId ? parsedAppIdH.ref : 0;
-    m_r2018Attachment = parsedR2018Attachment;
-    m_r2018XAxisDir = parsedR2018XAxisDirection;
-    m_r2018InsertionPoint = parsedR2018InsertionPoint;
-    m_r2018RectWidth = parsedR2018RectangleWidth;
-    m_r2018RectHeight = parsedR2018RectangleHeight;
-    m_r2018ExtentsHeight = parsedR2018ExtentsHeight;
-    m_r2018ExtentsWidth = parsedR2018ExtentsWidth;
-    m_r2018ColumnType = parsedColumnType;
-    m_r2018ColumnCount = parsedColumnCount;
-    m_r2018ColumnWidth = parsedColumnWidth;
-    m_r2018ColumnGutter = parsedColumnGutter;
-    m_r2018ColumnAutoHeight = parsedColumnAutoHeight;
-    m_r2018ColumnFlowReversed = parsedColumnFlowReversed;
-    m_r2018ColumnHeights = std::move(parsedColumnHeights);
+    storeDwgMTextR2018Block(std::move(parsedR2018), *this);
     styleH = parsedStyleH;
     DRW_DBG("text style Handle: "); DRW_DBG(styleH.code); DRW_DBG(".");
     DRW_DBG(styleH.size); DRW_DBG("."); DRW_DBG(styleH.ref); DRW_DBG("\n");
@@ -14209,14 +13556,6 @@ bool DRW_Vertex::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs
 
 bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     try {
-    const bool isCoordinateX = code >= 10 && code <= 13;
-    if (!isValidDxfCoordinateTransition(code))
-        return false;
-    if (m_dxfPendingCoordinateGroup != 0)
-        m_dxfPendingCoordinateGroup = 0;
-    if (isCoordinateX)
-        m_dxfPendingCoordinateGroup = code;
-
     switch (code) {
     case 2:
         name = reader->getUtf8String();
@@ -14381,7 +13720,7 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         pixelSize = reader->getDouble();
         break;
     case 52:
-        angle = reader->getDouble();
+        angle = reader->getDouble() / ARAD;
         break;
     case 53: // pattern line angle — starts a new PatternLine record
         if (!validateCurrentPatternLineDxf())
@@ -14392,7 +13731,7 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         if (patternLines.size() >= static_cast<std::size_t>(kMaxHatchItems))
             return false;
         patternLines.push_back(PatternLine());
-        patternLines.back().angle = reader->getDouble();
+        patternLines.back().angle = reader->getDouble() / ARAD;
         m_dxfPatternDashCountExpected = -1;
         m_dxfPatternDashCountSeen = false;
         break;
@@ -14432,7 +13771,6 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
             break;
         }
         if (arc) arc->isccw = reader->getInt32();
-        else if (ellipse) ellipse->isccw = reader->getInt32();
         // polyline path: 73 is the is-closed flag -> set bit 0 only, leaving the
         // rest of pline->flags untouched (order-independent vs code 72).
         else if (pline) pline->flags = (pline->flags & ~1) | (reader->getInt32() ? 1 : 0);
@@ -14543,7 +13881,6 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         break;
     case 76:
         hpattern = reader->getInt32();
-        m_dxfPatternTypeSeen = true;
         break;
     case 77:
         doubleflag = reader->getInt32();
@@ -14732,8 +14069,7 @@ bool DRW_Hatch::validateCurrentPatternLineDxf() const {
 }
 
 bool DRW_Hatch::validateCurrentBoundaryPathDxf() const {
-    if (m_boundaryHandleCount != 0 || m_dxfPendingCoordinateGroup != 0
-        || !validateCurrentSplineDxf())
+    if (m_boundaryHandleCount != 0 || !validateCurrentSplineDxf())
         return false;
     if (!loop)
         return true;
@@ -14753,17 +14089,6 @@ bool DRW_Hatch::validateCurrentBoundaryPathDxf() const {
 }
 
 bool DRW_Hatch::validateDxf() const {
-    // DXF HATCH/MPolygon stores only the OCS elevation in group 30. The
-    // elevation point's group-10 X and group-20 Y components are fixed at
-    // zero; boundary and seed-point group-10/20 pairs are handled separately
-    // as two-dimensional OCS coordinates above.
-    if (m_dxfPendingCoordinateGroup != 0
-        || basePoint.x != 0.0 || basePoint.y != 0.0
-        || !std::isfinite(basePoint.z)
-        || !std::isfinite(extPoint.x) || !std::isfinite(extPoint.y)
-        || !std::isfinite(extPoint.z)
-        || (extPoint.x == 0.0 && extPoint.y == 0.0 && extPoint.z == 0.0))
-        return false;
     if (!validateCurrentBoundaryPathDxf()
         || !validateCurrentPatternLineDxf())
         return false;
@@ -14783,40 +14108,40 @@ bool DRW_Hatch::validateDxf() const {
 }
 
 bool DRW_MPolygon::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
-    // MPOLYGON shares HATCH's boundary/pattern/gradient codes, so delegate those
-    // to DRW_Hatch::parseCode. It adds a trailer that plain HATCH never emits:
-    //   63 / 421 / 430  fill color (ACI / RGB / book-name) — the filled area's
-    //                   color, which may differ from the boundary outline color;
-    //   11 / 21         MPOLYGON offset-vector components (not an edge point);
-    //   99              count of degenerate boundary paths.
-    // 63/421 are also gradient sub-codes in HATCH, so only claim them here when no
-    // gradient is being accumulated (gradColors empty) — otherwise defer to base.
-    // The MPOLYGON group-11/21 offset vector is a top-level trailer field,
-    // whereas the same groups describe edge data inside boundary paths.
-    if (m_dxfOffsetVectorPending) {
-        if (code != 21)
-            return false;
-        xDirY = reader->getDouble();
-        m_dxfOffsetVectorPending = false;
-        return true;
-    }
-    if (dxfPatternTypeSeen() && code == 11) {
-        xDirX = reader->getDouble();
-        m_dxfOffsetVectorPending = true;
-        return true;
-    }
-    if (dxfPatternTypeSeen() && code == 21)
-        return false;
-    if (!isValidDxfCoordinateTransition(code))
-        return false;
+    // MPOLYGON shares HATCH's boundary/pattern/gradient codes but overloads
+    // several of them: 70 is the version (HATCH stores it as `solid`), 71 is
+    // the solid flag (HATCH stores it as `associative`), the after-loop 73
+    // is annotatedBoundary, and 11/21 is the boundary x-direction vector that
+    // DRW_Hatch would otherwise feed into a line-edge's end point. m_loopsDone
+    // flips once the loop list is behind us so late 73/11/21 go to the trailer
+    // instead of the current loop record.
     switch (code) {
+    case 70:
+        mpVersion = reader->getInt32();
+        return mpVersion >= 0 && mpVersion <= 32767;
+    case 71:
+        solid = reader->getInt32() != 0 ? 1 : 0;
+        return true;
+    case 76:
+        // Flip into "trailer" mode first; DRW_Hatch::parseCode stores hpattern.
+        m_loopsDone = true;
+        break;
     case 73:
-        // Before top-level group 76 this code belongs to a boundary path
-        // (polyline closure or arc/ellipse direction); after it, Autodesk
-        // assigns group 73 to MPOLYGON's annotated-boundary flag.
-        if (dxfPatternTypeSeen()) {
+        if (m_loopsDone) {
             annotatedBoundary = reader->getInt32();
-            return annotatedBoundary == 0 || annotatedBoundary == 1;
+            return true;
+        }
+        break;  // loop's closed bit, let DRW_Hatch::parseCode handle it
+    case 11:
+        if (m_loopsDone) {
+            xDirX = reader->getDouble();
+            return true;
+        }
+        break;  // line-edge end inside an open loop
+    case 21:
+        if (m_loopsDone) {
+            xDirY = reader->getDouble();
+            return true;
         }
         break;
     case 63:
@@ -14837,48 +14162,168 @@ bool DRW_MPolygon::parseCode(int code, const std::unique_ptr<dxfReader>& reader)
     return DRW_Hatch::parseCode(code, reader);
 }
 
-bool DRW_MPolygon::validateDxf() const {
-    return DRW_Hatch::validateDxf() && !m_dxfOffsetVectorPending
-        && (annotatedBoundary == 0 || annotatedBoundary == 1)
-        && std::isfinite(xDirX) && std::isfinite(xDirY);
+bool DRW_MPolygon::polylineLoop(const DRW_HatchLoop& loop, DRW_LWPolyline& out) {
+    out.vertlist.clear();
+    out.flags = 1;  // closed
+    // A polyline-loop record (bit 2) carries its single DRW_LWPolyline as the
+    // only object. Copy it as-is.
+    if ((loop.type & 2) == 2) {
+        if (loop.objlist.empty())
+            return false;
+        const DRW_LWPolyline* pl = dynamic_cast<const DRW_LWPolyline*>(loop.objlist.at(0).get());
+        if (pl == nullptr)
+            return false;
+        for (const std::shared_ptr<DRW_Vertex2D>& v : pl->vertlist) {
+            if (!v)
+                return false;
+            out.vertlist.push_back(std::make_shared<DRW_Vertex2D>(*v));
+        }
+        out.flags = (pl->flags & 1) ? 1 : 0;
+        return !out.vertlist.empty();
+    }
+    if (loop.objlist.empty())
+        return false;
+    struct Seg {
+        DRW_Coord p;
+        DRW_Coord q;
+        double bulge;
+    };
+    std::vector<Seg> segs;
+    segs.reserve(loop.objlist.size());
+    double bboxMinX = 0.0, bboxMinY = 0.0, bboxMaxX = 0.0, bboxMaxY = 0.0;
+    bool bboxInit = false;
+    auto track = [&](const DRW_Coord& c) {
+        if (!bboxInit) {
+            bboxMinX = bboxMaxX = c.x;
+            bboxMinY = bboxMaxY = c.y;
+            bboxInit = true;
+        } else {
+            bboxMinX = std::min(bboxMinX, c.x);
+            bboxMaxX = std::max(bboxMaxX, c.x);
+            bboxMinY = std::min(bboxMinY, c.y);
+            bboxMaxY = std::max(bboxMaxY, c.y);
+        }
+    };
+    for (const auto& ownedEdge : loop.objlist) {
+        const DRW_Entity* edge = ownedEdge.get();
+        if (edge == nullptr)
+            return false;
+        if (edge->eType == DRW::LINE) {
+            const DRW_Line* ln = static_cast<const DRW_Line*>(edge);
+            Seg s{ln->basePoint, ln->secPoint, 0.0};
+            track(s.p);
+            track(s.q);
+            segs.push_back(s);
+        } else if (edge->eType == DRW::ARC) {
+            // Hatch arc convention: isccw selects between (a0, a1) and
+            // (2*pi - a0, 2*pi - a1); the sweep is signed by direction.
+            const DRW_Arc* a = static_cast<const DRW_Arc*>(edge);
+            const int ccw = a->isccw;
+            double s = ccw ? a->staangle : (2.0 * M_PI - a->staangle);
+            double t = ccw ? a->endangle : (2.0 * M_PI - a->endangle);
+            const double rawSweep = std::fabs(a->endangle - a->staangle);
+            double sweep;
+            if (rawSweep >= 2.0 * M_PI - 1e-12) {
+                sweep = 2.0 * M_PI;
+            } else {
+                double d = ccw ? (t - s) : (s - t);
+                while (d < 0.0) d += 2.0 * M_PI;
+                while (d > 2.0 * M_PI) d -= 2.0 * M_PI;
+                sweep = d;
+            }
+            const double sign = ccw ? +1.0 : -1.0;
+            if (std::fabs(sweep - 2.0 * M_PI) < 1e-12) {
+                // Represent a full circle as two half-sweep bulges.
+                DRW_Coord ps{a->basePoint.x + a->radious * std::cos(s),
+                             a->basePoint.y + a->radious * std::sin(s),
+                             0.0};
+                DRW_Coord mid{2.0 * a->basePoint.x - ps.x,
+                              2.0 * a->basePoint.y - ps.y, 0.0};
+                segs.push_back({ps, mid, sign * 1.0});
+                segs.push_back({mid, ps, sign * 1.0});
+                track(ps);
+                track(mid);
+            } else {
+                DRW_Coord ps{a->basePoint.x + a->radious * std::cos(s),
+                             a->basePoint.y + a->radious * std::sin(s),
+                             0.0};
+                DRW_Coord qs{a->basePoint.x + a->radious * std::cos(t),
+                             a->basePoint.y + a->radious * std::sin(t),
+                             0.0};
+                segs.push_back({ps, qs, sign * std::tan(sweep / 4.0)});
+                track(ps);
+                track(qs);
+            }
+        } else {
+            // ELLIPSE / SPLINE / unknown: refused, as ezdxf does.
+            return false;
+        }
+    }
+    const double diag = std::hypot(bboxMaxX - bboxMinX, bboxMaxY - bboxMinY);
+    const double tol = 1e-9 * std::max(1.0, diag);
+    for (size_t i = 0; i < segs.size(); ++i) {
+        const Seg& cur = segs[i];
+        const Seg& nxt = segs[(i + 1) % segs.size()];
+        if (std::hypot(cur.q.x - nxt.p.x, cur.q.y - nxt.p.y) > tol)
+            return false;
+    }
+    for (const Seg& s : segs) {
+        auto v = std::make_shared<DRW_Vertex2D>();
+        v->x = s.p.x;
+        v->y = s.p.y;
+        v->bulge = s.bulge;
+        out.vertlist.push_back(v);
+    }
+    return !out.vertlist.empty();
 }
 
-// DRW_MPolygon::parseDwg — AcDbMPolygon DWG body.
-// Layout mirrors HATCH except (per ACadSharp MPolygon / libreDWG dwg.spec):
-//   * a leading BS `style` (DXF group 75) precedes the gradient block, and
-//   * the trailer is a fill CMC + boundary x-direction (2RD) + degenerate-path
-//     count (BL) instead of HATCH's pixel-size + seed points.
-// The gradient/elevation/extrusion/name/solid/associative prologue and the whole
-// boundary-loop body are identical, so they reuse DRW_Hatch::parseDwgBoundaryData.
-// DWG runtime coverage uses testdata/mpolygon_solid.dwg, ODA-synthesized from
-// the ezdxf-verified inline DXF in mpolygon_tests.cpp and confirmed with the
-// dwg-parser oracle.
+// Reset MPOLYGON-only carriers alongside DRW_Hatch::resetDwgState(). Also used
+// at the start of parseDwg and inside its fail lambda so a reused entity never
+// publishes stale additions after a failed parse.
+void DRW_MPolygon::resetMPolygonState() {
+    fillColorAci = 0;
+    fillColorRgb = -1;
+    fillColorName.clear();
+    xDirX = 0.0;
+    xDirY = 0.0;
+    degenerateLoops = 0;
+    mpVersion = 1;
+    annotatedBoundary = 0;
+    m_loopsDone = false;
+}
+
+// DRW_MPolygon::parseDwg — AcDbMPolygon DWG body in ODA's layout.
+//
+// AcDbMPolygon is HATCH-derived but has a different DWG body. The leading BS
+// is the version (DXF 70), not a style; there is no associative bit and no
+// second style BS after the loops; each loop is a `is_closed`/`hasBulge`/BL
+// count/vertices record (no derived-boundary bit, no edge paths); and only
+// the common entity handles follow — no boundary-source-handle list. The
+// trailer is HATCH-foreign too: fill CMC, 2RD x-direction and BL degenerate
+// path count instead of HATCH's pixel size and seed points.
+//
+// Decoded from ODA File Converter output: 8 AC1015 objects accounted to the
+// RL bit size, and 24 R2004/R2007/R2010/R2018 objects (including the repo
+// fixture) accounted to 0 bits by `mpoly_bitsize_check.py`,
+// `mpoly_generic_decode.py` and `mpoly_r2004plus_accounting.py`.
 bool DRW_MPolygon::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs){
     resetDwgState();
+    resetMPolygonState();
     dwgBuffer *sourceBuf = buf;
     auto fail = [this, sourceBuf]() {
         if (sourceBuf != nullptr)
             sourceBuf->invalidate();
         resetDwgState();
+        resetMPolygonState();
         return false;
     };
     if (sourceBuf == nullptr)
         return fail();
 
-    fillColorAci = 0;
-    fillColorRgb = -1;
-    fillColorName.clear();
-    annotatedBoundary = 0;
-    xDirX = 0.0;
-    xDirY = 0.0;
-    m_dxfOffsetVectorPending = false;
-    degenerateLoops = 0;
     dwgBuffer bodyProbe = sourceBuf->forkIndependent();
     dwgBuffer stringProbe = sourceBuf->forkIndependent();
     buf = &bodyProbe;
     dwgBuffer *sBuf = version > DRW::AC1018 ? &stringProbe : buf;
-    std::uint32_t totalBoundItems = 0;
-    bool havePixelSize = false;
     if (!DRW_Entity::parseDwg(
             version, buf, version > DRW::AC1018 ? &stringProbe : nullptr, bs)
         || !buf->isGood() || !sBuf->isGood())
@@ -14897,13 +14342,15 @@ bool DRW_MPolygon::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t 
         }
     }
 
-    // Leading BS style (group 75) — read once here and again after the loops
-    // below (HATCH has only the latter); matches the reference parser, which
-    // discards this first read.
-    std::uint16_t parsedLeadingStyle = 0;
-    if (!readBoundedBitShort(*buf, bodyEndBit, parsedLeadingStyle))
+    // Leading BS is MPOLYGON's version (DXF code 70), not HATCH's style. ODA
+    // writes 1; a value above 32767 would overflow DXF's unsigned-16 field, so
+    // refuse it before taking the parse any further.
+    std::uint16_t parsedMpVersion = 0;
+    if (!readBoundedBitShort(*buf, bodyEndBit, parsedMpVersion))
         return fail();
-    hstyle = parsedLeadingStyle;
+    if (parsedMpVersion > 32767u)
+        return fail();
+    mpVersion = static_cast<int>(parsedMpVersion);
 
     if (version > DRW::AC1015) { //2004+ gradient (same layout as HATCH)
         if (!readBoundedHatchGradient(
@@ -14927,27 +14374,65 @@ bool DRW_MPolygon::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t 
         return fail();
     }
     bool parsedSolid = false;
-    bool parsedAssociative = false;
+    // MPOLYGON writes only the solid bit — there is no associative bit between
+    // the name and the loop count in ODA's layout. associative stays 0.
     if (!sBuf->isGood()
         || currentDwgBit(sBuf) > stringEndBit
-        || !readBoundedBit(*buf, bodyEndBit, parsedSolid)
-        || !readBoundedBit(*buf, bodyEndBit, parsedAssociative))
+        || !readBoundedBit(*buf, bodyEndBit, parsedSolid))
         return fail();
     solid = parsedSolid;
-    associative = parsedAssociative;
+    associative = 0;
     name = std::move(parsedName);
 
-    if (!parseDwgBoundaryData(version, buf, totalBoundItems, havePixelSize))
+    // Each MPOLYGON loop is an is_closed/hasBulge/vertex-count record; no
+    // derived-boundary bit, no edge paths, no boundary-source-handle count.
+    std::uint32_t parsedLoopCount = 0;
+    if (!readTableBodyCount(version, buf, objSize, kMaxHatchItems, 4,
+                            parsedLoopCount))
         return fail();
+    if (!DRW::reserve(looplist, parsedLoopCount))
+        return fail();
+    loopsnum = static_cast<std::int32_t>(parsedLoopCount);
+    for (std::uint32_t i = 0; i < parsedLoopCount; ++i) {
+        bool closed = false;
+        bool asBulge = false;
+        if (!proxyEntityHasBits(*buf, bodyEndBit, 2)
+            || !readBoundedBit(*buf, bodyEndBit, closed)
+            || !readBoundedBit(*buf, bodyEndBit, asBulge))
+            return fail();
+        std::uint32_t numVert = 0;
+        if (!readTableBodyCount(version, buf, objSize, kMaxHatchItems,
+                                asBulge ? 130u : 128u, numVert))
+            return fail();
+        auto polyline = std::make_shared<DRW_LWPolyline>();
+        polyline->flags = closed ? 1 : 0;
+        polyline->vertexnum = static_cast<int>(numVert);
+        for (std::uint32_t j = 0; j < numVert; ++j) {
+            DRW_Vertex2D v;
+            if (!readBoundedRawDouble(*buf, bodyEndBit, v.x)
+                || !readBoundedRawDouble(*buf, bodyEndBit, v.y)
+                || !std::isfinite(v.x) || !std::isfinite(v.y))
+                return fail();
+            if (asBulge) {
+                if (!readBoundedBitDouble(*buf, bodyEndBit, v.bulge)
+                    || !std::isfinite(v.bulge))
+                    return fail();
+            }
+            polyline->addVertex(v);
+        }
+        auto hatchLoop = std::make_shared<DRW_HatchLoop>(2); // polyline path
+        hatchLoop->objlist.push_back(polyline);
+        hatchLoop->update();
+        looplist.push_back(hatchLoop);
+    }
 
-    std::uint16_t parsedStyle = 0;
     std::uint16_t parsedPattern = 0;
-    if (!readBoundedBitShort(*buf, bodyEndBit, parsedStyle)
-        || !readBoundedBitShort(*buf, bodyEndBit, parsedPattern))
+    if (!readBoundedBitShort(*buf, bodyEndBit, parsedPattern))
         return fail();
-    hstyle = parsedStyle;
     hpattern = parsedPattern;
-    if (!solid){
+    hstyle = 0; // MPOLYGON has no second style BS; HATCH's second style is absent.
+
+    if (!solid) {
         double parsedAngle = 0.0;
         double parsedScale = 0.0;
         bool parsedDoubleFlag = false;
@@ -14967,7 +14452,7 @@ bool DRW_MPolygon::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t 
         if (!DRW::reserve(patternLines, parsedDeflines))
             return fail();
         deflines = static_cast<int>(parsedDeflines);
-        for (std::uint32_t i = 0 ; i < parsedDeflines; ++i){
+        for (std::uint32_t i = 0; i < parsedDeflines; ++i) {
             PatternLine patternLine;
             if (!readBoundedBitDouble(*buf, bodyEndBit, patternLine.angle)
                 || !readBoundedBitDouble(*buf, bodyEndBit, patternLine.baseX)
@@ -14987,7 +14472,7 @@ bool DRW_MPolygon::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t 
                     *buf, bodyEndBit, static_cast<std::uint64_t>(numDashL) * 2u)
                 || !DRW::reserve(patternLine.dashList, numDashL))
                 return fail();
-            for (std::uint32_t d = 0 ; d < numDashL; ++d) {
+            for (std::uint32_t d = 0; d < numDashL; ++d) {
                 double dash = 0.0;
                 if (!readBoundedBitDouble(*buf, bodyEndBit, dash)
                     || !std::isfinite(dash))
@@ -15021,6 +14506,8 @@ bool DRW_MPolygon::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t 
         return fail();
     degenerateLoops = static_cast<std::int32_t>(parsedDegenerateLoops);
 
+    // MPOLYGON carries only the common entity handles; HATCH's trailing
+    // boundary-source-handle list is absent.
     std::uint64_t handleEndBit = 0;
     if (!dwgHandleStreamEndBit(*sourceBuf, version, objSize, bs,
                                handleEndBit))
@@ -15029,14 +14516,6 @@ bool DRW_MPolygon::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t 
     if (!DRW_Entity::parseDwgEntHandle(version, &handleProbe, true,
                                        handleEndBit)
         || !handleProbe.isGood())
-        return fail();
-    for (std::uint32_t i = 0 ; i < totalBoundItems; ++i) {
-        dwgHandle boundaryHandle;
-        if (!readBoundedDwgHandle(handleProbe, handleEndBit, handle, false,
-                                  boundaryHandle))
-            return fail();
-    }
-    if (!handleProbe.isGood())
         return fail();
 
     *sourceBuf = handleProbe;
@@ -15112,28 +14591,60 @@ bool DRW_MPolygon::encodeDwg(DRW::Version version, dwgBufferW *buf,
                              dwgBufferW *handleBuf) {
     (void)bs;
     if (!validateDwgHatchData(*this)
-        || !isValidCount(degenerateLoops, kMaxHatchItems))
+        || !isValidCount(degenerateLoops, kMaxHatchItems)
+        || mpVersion < 0 || mpVersion > 32767
+        || annotatedBoundary != 0)
         return false;
+    // Every loop must flatten into a bulge polyline (LINE / ARC only); refuse
+    // ellipse, spline or any other edge up front so the file stays loss-free.
+    for (const auto& loop : looplist) {
+        if (!loop)
+            return false;
+        DRW_LWPolyline probe;
+        if (!polylineLoop(*loop, probe))
+            return false;
+    }
     oType = kDwgClassNum;
     if (!encodeDwgCommon(version, buf, strBuf))
         return false;
 
     dwgBufferW *sb = strBuf ? strBuf : buf;
 
-    // AcDbMPolygon has a leading style field before the HATCH-like gradient
-    // prologue. The same style is emitted again after the boundary data.
-    buf->putBitShort(static_cast<std::uint16_t>(hstyle));
+    // AcDbMPolygon writes the version BS first (DXF code 70), not a style.
+    buf->putBitShort(static_cast<std::uint16_t>(mpVersion));
     encodeDwgGradientData(version, buf, sb);
 
     buf->putBitDouble(basePoint.z);
     buf->put3BitDouble(extPoint);
     sb->putVariableText(version, name);
     buf->putBit(static_cast<std::uint8_t>(solid));
-    buf->putBit(static_cast<std::uint8_t>(associative));
-    if (!encodeDwgBoundaryData(version, buf)) return false;
+    // No associative bit: MPOLYGON is never associative in the ODA layout.
 
-    buf->putBitShort(static_cast<std::uint16_t>(hstyle));
+    // Each loop writes as is_closed/hasBulge/vertex-count/vertices; no derived
+    // bit, no edge paths, no boundary-source-handle count.
+    buf->putBitLong(static_cast<std::int32_t>(looplist.size()));
+    for (const auto& loop : looplist) {
+        DRW_LWPolyline polyline;
+        if (!polylineLoop(*loop, polyline))
+            return false;
+        const bool closed = (polyline.flags & 1) != 0;
+        bool asBulge = false;
+        for (const auto& v : polyline.vertlist) {
+            if (v && v->bulge != 0.0) { asBulge = true; break; }
+        }
+        buf->putBit(static_cast<std::uint8_t>(closed));
+        buf->putBit(static_cast<std::uint8_t>(asBulge));
+        buf->putBitLong(static_cast<std::int32_t>(polyline.vertlist.size()));
+        for (const auto& v : polyline.vertlist) {
+            buf->putRawDouble(v->x);
+            buf->putRawDouble(v->y);
+            if (asBulge)
+                buf->putBitDouble(v->bulge);
+        }
+    }
+
     buf->putBitShort(static_cast<std::uint16_t>(hpattern));
+    // No second style BS: hstyle is held locally at 0 and never emitted again.
 
     if (!solid) {
         buf->putBitDouble(angle);
@@ -15801,7 +15312,7 @@ bool DRW_Spline::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         if (m_dxfKnotCountSeen)
             return false;
         nknots = reader->getInt32();
-        if (!isValidCount(nknots, std::numeric_limits<std::int16_t>::max()))
+        if (!isValidCount(nknots, kMaxDxfItems))
             return false;
         m_dxfKnotCountSeen = true;
         break;
@@ -15809,7 +15320,7 @@ bool DRW_Spline::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         if (m_dxfControlCountSeen)
             return false;
         ncontrol = reader->getInt32();
-        if (!isValidCount(ncontrol, std::numeric_limits<std::int16_t>::max()))
+        if (!isValidCount(ncontrol, kMaxDxfItems))
             return false;
         m_dxfControlCountSeen = true;
         break;
@@ -15817,7 +15328,7 @@ bool DRW_Spline::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         if (m_dxfFitCountSeen)
             return false;
         nfit = reader->getInt32();
-        if (!isValidCount(nfit, std::numeric_limits<std::int16_t>::max()))
+        if (!isValidCount(nfit, kMaxDxfItems))
             return false;
         m_dxfFitCountSeen = true;
         break;
@@ -15886,8 +15397,6 @@ bool DRW_Spline::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
 }
 
 bool DRW_Spline::validateDxf() const {
-    if (flags > std::numeric_limits<std::int16_t>::max())
-        return false;
     if (m_dxfKnotCountSeen
         && knotslist.size() != static_cast<std::size_t>(nknots))
         return false;
@@ -15897,16 +15406,7 @@ bool DRW_Spline::validateDxf() const {
     if (m_dxfFitCountSeen
         && fitlist.size() != static_cast<std::size_t>(nfit))
         return false;
-    if (!validatePayloadFields(/*allowMixedLists=*/true))
-        return false;
-    if (!weightlist.empty() && weightlist.size() != controllist.size())
-        return false;
-    if ((flags & 0x04) != 0
-        && (controllist.empty() || weightlist.size() != controllist.size()))
-        return false;
-    if (controllist.empty() && (!knotslist.empty() || !weightlist.empty()))
-        return false;
-    return true;
+    return validatePayloadFields(/*allowMixedLists=*/true);
 }
 
 bool DRW_Spline::validatePayloadFields(bool allowMixedLists) const {
@@ -15928,7 +15428,8 @@ bool DRW_Spline::validatePayloadFields(bool allowMixedLists) const {
     };
 
     if (!isValidSplineDegree(degree)
-        // AutoCAD 2013+ fit spline flags include bits 32 and 1024.
+        // Bits above 16 (AutoCAD 2013+ sets 32 and 1024 on fit splines) are
+        // not used, but a 16-bit value is accepted.
         || flags < 0 || flags > 0xFFFF
         || !finiteCoord(normalVec) || !finiteCoord(tgStart)
         || !finiteCoord(tgEnd) || !finite(tolknot)
@@ -15968,7 +15469,7 @@ bool DRW_Helix::validateDxf() const {
     return DRW_Spline::validateDxf()
         && finite(axisBasePt) && finite(startPt) && finite(axisVector)
         && std::isfinite(radius) && std::isfinite(turns)
-        && std::isfinite(turnHeight) && constraintType <= 2;
+        && std::isfinite(turnHeight);
 }
 
 bool DRW_Helix::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
@@ -16035,7 +15536,7 @@ bool DRW_Helix::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     case 280:
         {
             int value = 0;
-            if (!readDxfIntInRange(reader, 0, 2, value))
+            if (!readDxfIntInRange(reader, 0, 0xFF, value))
                 return false;
             constraintType = static_cast<std::uint8_t>(value);
         }
@@ -16154,7 +15655,7 @@ bool DRW_Spline::parseDwgSplineBody(DRW::Version version, dwgBuffer *buf){
         return false;
     }
     if (scenario == 2) {
-        flags = 0;
+        flags = 8;//scenario 2 = not rational & planar
         if (m_splineFlags1 & kSplineFlagClosed)
             flags |= 1;
         if (!readBoundedBitDouble(*buf, bodyEndBit, tolfit)
@@ -16177,7 +15678,7 @@ bool DRW_Spline::parseDwgSplineBody(DRW::Version version, dwgBuffer *buf){
         }
         DRW_DBG("\nnumber of fit points: "); DRW_DBG(nfit);
     } else if (scenario == 1) {
-        flags = 0;
+        flags = 8;//scenario 1 = rational & planar
         bool rational = false;
         bool closed = false;
         bool periodic = false;
@@ -16213,10 +15714,8 @@ bool DRW_Spline::parseDwgSplineBody(DRW::Version version, dwgBuffer *buf){
         bool hasWeights = false;
         if (!readBoundedBit(*buf, bodyEndBit, hasWeights))
             return false;
-        weight = hasWeights ? 1 : 0;
-        // DXF SPLINE group-70 bit 4 (0x04) means rational. Bit 16 (0x10)
-        // means linear and also implies planar; it is not the DWG weight flag.
-        if (weight) flags |= 0x04;
+        weight = hasWeights ? 1 : 0; // flags bit 4: weights present (code 70)
+        if (weight) flags |= 0x10;
         if (!dwgSafety::multiply(static_cast<std::uint64_t>(ncontrol),
                                  weight ? 8u : 6u, controlBits))
             return false;
@@ -16293,18 +15792,6 @@ bool DRW_Spline::parseDwgSplineBody(DRW::Version version, dwgBuffer *buf){
             || !std::isfinite(fit.z))
             return false;
         parsedFits.push_back(std::make_shared<DRW_Coord>(fit));
-    }
-
-    DRW_Coord parsedNormal;
-    const bool hasPlanarControls = scenario == 1
-        && deriveSplinePlaneNormal(parsedControls, nullptr, nullptr,
-                                   parsedNormal);
-    const bool hasPlanarFitPoints = scenario == 2
-        && deriveSplinePlaneNormal(parsedFits, &tgStart, &tgEnd,
-                                   parsedNormal);
-    if (hasPlanarControls || hasPlanarFitPoints) {
-        flags |= 0x08;
-        normalVec = parsedNormal;
     }
 
     if (DRW_DBGGL == DRW_dbg::Level::Debug) {
@@ -18128,42 +17615,23 @@ bool DRW_PointCloudEx::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uin
 bool DRW_Surface::parseCode(int code, const std::unique_ptr<dxfReader>& reader) {
     switch (code) {
     case 1:
-    case 3: {
+    case 3:
         // SURFACE ACIS payloads use text groups in the AcDbModelerGeometry
         // subclass. Keep the bytes verbatim; group 3 is a continuation of
         // the same payload and must not be interpreted as a surface field.
-        const std::string text = reader->getString();
-        const std::size_t offset = rawAcisData.size();
-        if (!appendTextBytesChecked(rawAcisData, text,
+        if (!appendTextBytesChecked(rawAcisData, reader->getString(),
                                     dwgSafety::MaxBufferSize))
             return false;
-        dxfPayloadChunks.emplace_back(code, offset, text.size());
         break;
-    }
-    case 70: {
-        int value = 0;
-        if (!readDxfIntInRange(reader, 0,
-                               std::numeric_limits<std::int16_t>::max(), value))
-            return false;
-        modelerFormatVersion = value;
+    case 70:
+        modelerFormatVersion = reader->getInt32();
         break;
-    }
-    case 71: {
-        int value = 0;
-        if (!readDxfIntInRange(reader, 0,
-                               std::numeric_limits<std::int16_t>::max(), value))
-            return false;
-        uIsolines = value;
+    case 71:
+        uIsolines = reader->getInt32();
         break;
-    }
-    case 72: {
-        int value = 0;
-        if (!readDxfIntInRange(reader, 0,
-                               std::numeric_limits<std::int16_t>::max(), value))
-            return false;
-        vIsolines = value;
+    case 72:
+        vIsolines = reader->getInt32();
         break;
-    }
     case 310:
         // AcDbEntity proxy graphics precede the AcDbModelerGeometry subclass,
         // so the announced bytes belong to the entity, not to the ACIS body.
@@ -18174,12 +17642,9 @@ bool DRW_Surface::parseCode(int code, const std::unique_ptr<dxfReader>& reader) 
             std::vector<std::uint8_t> decoded;
             if (!decodeHexBytes(reader->getString(), decoded))
                 return false;
-            const std::size_t offset = rawAcisData.size();
-            const std::size_t length = decoded.size();
             if (!appendBytesChecked(rawAcisData, decoded,
                                     dwgSafety::MaxBufferSize))
                 return false;
-            dxfPayloadChunks.emplace_back(code, offset, length);
         }
         break;
     default:
@@ -18201,38 +17666,23 @@ bool DRW_ExtrudedSurface::parseCode(
         break;
     }
     case 90:
-        if (!m_dxfInSubtype)
-            return DRW_Surface::parseCode(code, reader);
         {
+            // The class id, then the size of the 310 data that follows.
             const std::int32_t value = reader->getInt32();
-            if (value < 0 || static_cast<std::size_t>(value) >
-                                 DRW::kMaxDxfBinaryPayloadBytes)
+            if (value < 0 || m_dxfDataSizeSeen)
                 return false;
-            if (!m_dxfClassIdSeen) {
-                classId = static_cast<std::uint32_t>(value);
-                m_dxfClassIdSeen = true;
-            } else if (!m_dxfDataSizeSeen) {
-                m_dxfDeclaredDataSize = static_cast<std::uint32_t>(value);
+            if (m_dxfClassIdSeen) {
                 m_dxfDataSizeSeen = true;
-            } else {
-                return false;
+                break;
             }
+            classId = static_cast<std::uint32_t>(value);
+            m_dxfClassIdSeen = true;
         }
         break;
     case 310:
+        // Extrusion data is not kept; it must not join the ACIS body.
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
-        {
-            std::vector<std::uint8_t> decoded;
-            if (!decodeHexBytes(reader->getString(), decoded)
-                || (m_dxfDataSizeSeen
-                    && (dxfBinaryData.size() > m_dxfDeclaredDataSize
-                        || decoded.size() > m_dxfDeclaredDataSize
-                               - dxfBinaryData.size()))
-                || !appendBytesChecked(dxfBinaryData, decoded,
-                                       DRW::kMaxDxfBinaryPayloadBytes))
-                return false;
-        }
         break;
     case 10:
         sweepVector.x = reader->getDouble();
@@ -18296,7 +17746,7 @@ bool DRW_ExtrudedSurface::parseCode(
             return DRW_Surface::parseCode(code, reader);
         {
             const std::int32_t value = reader->getInt32();
-            if (value < 0 || value > 3)
+            if (value < 0 || value > std::numeric_limits<std::uint16_t>::max())
                 return false;
             sweepAlignmentFlags = value;
         }
@@ -18306,35 +17756,28 @@ bool DRW_ExtrudedSurface::parseCode(
             return DRW_Surface::parseCode(code, reader);
         {
             const std::int32_t value = reader->getInt32();
-            if (value < 0
-                || value > std::numeric_limits<std::int16_t>::max())
+            if (value < 0 || value > std::numeric_limits<std::uint16_t>::max())
                 return false;
             pathFlags = value;
         }
         break;
     case 290:
-        if (!readDxfBool(reader, solid))
-            return false;
+        solid = reader->getInt32() != 0;
         break;
     case 292:
-        if (!readDxfBool(reader, alignStart))
-            return false;
+        alignStart = reader->getInt32() != 0;
         break;
     case 293:
-        if (!readDxfBool(reader, bank))
-            return false;
+        bank = reader->getInt32() != 0;
         break;
     case 294:
-        if (!readDxfBool(reader, basePointSet))
-            return false;
+        basePointSet = reader->getInt32() != 0;
         break;
     case 295:
-        if (!readDxfBool(reader, sweepEntityTransformComputed))
-            return false;
+        sweepEntityTransformComputed = reader->getInt32() != 0;
         break;
     case 296:
-        if (!readDxfBool(reader, pathEntityTransformComputed))
-            return false;
+        pathEntityTransformComputed = reader->getInt32() != 0;
         break;
     default:
         return DRW_Surface::parseCode(code, reader);
@@ -18343,24 +17786,12 @@ bool DRW_ExtrudedSurface::parseCode(
 }
 
 bool DRW_ExtrudedSurface::finalizeDxf() const {
-    return m_dxfInSubtype && m_dxfClassIdSeen
-        && (!m_dxfDataSizeSeen
-            || dxfBinaryData.size() == m_dxfDeclaredDataSize)
-        && (m_dxfDataSizeSeen || dxfBinaryData.empty())
-        && (m_dxfExtrudedTransformCount == 0
-            || m_dxfExtrudedTransformCount == extrudedTransform.size())
-        && (m_dxfSweepTransformCount == 0
-            || m_dxfSweepTransformCount == sweepEntityTransform.size())
-        && (m_dxfPathTransformCount == 0
-            || m_dxfPathTransformCount == pathEntityTransform.size())
-        && finiteSurfaceCoord(sweepVector)
-        && finiteSurfaceCoord(referenceVector)
-        && finiteSurfaceMatrix(extrudedTransform)
-        && finiteSurfaceMatrix(sweepEntityTransform)
-        && finiteSurfaceMatrix(pathEntityTransform)
-        && std::isfinite(draftAngle) && std::isfinite(draftStartDistance)
-        && std::isfinite(draftEndDistance) && std::isfinite(twistAngle)
-        && std::isfinite(scaleFactor) && std::isfinite(alignAngle);
+    if (!m_dxfClassIdSeen)
+        return true;
+    return m_dxfInSubtype
+        && m_dxfExtrudedTransformCount == extrudedTransform.size()
+        && m_dxfSweepTransformCount == sweepEntityTransform.size()
+        && m_dxfPathTransformCount == pathEntityTransform.size();
 }
 
 bool DRW_SweptSurface::parseCode(
@@ -18380,27 +17811,18 @@ bool DRW_SweptSurface::parseCode(
             return DRW_Surface::parseCode(code, reader);
         m_dxfTypedFieldSeen = true;
         {
+            // Each entity id may be followed by the size of its 310 data.
             const std::int32_t value = reader->getInt32();
-            if (value < 0 || static_cast<std::size_t>(value) >
-                                 DRW::kMaxDxfBinaryPayloadBytes)
+            if (value < 0)
                 return false;
-            if (!m_dxfSweepEntityIdSeen) {
-                sweepEntityId = static_cast<std::uint32_t>(value);
-                m_dxfSweepEntityIdSeen = true;
-            } else if (!m_dxfSweepDataSizeSeen) {
-                m_dxfSweepDataSize = static_cast<std::uint32_t>(value);
-                m_dxfSweepDataSizeSeen = true;
-            } else if (!m_dxfPathEntityIdSeen
-                       && sweepData.size() == m_dxfSweepDataSize) {
-                pathEntityId = static_cast<std::uint32_t>(value);
-                m_dxfPathEntityIdSeen = true;
-            } else if (!m_dxfPathDataSizeSeen
-                       && m_dxfPathEntityIdSeen) {
-                m_dxfPathDataSize = static_cast<std::uint32_t>(value);
-                m_dxfPathDataSizeSeen = true;
-            } else {
-                return false;
+            if (m_dxfSweepEntityIdSeen) {
+                if (m_dxfDataSizeCount >= (m_dxfPathEntityIdSeen ? 2 : 1))
+                    return false;
+                ++m_dxfDataSizeCount;
+                break;
             }
+            sweepEntityId = static_cast<std::uint32_t>(value);
+            m_dxfSweepEntityIdSeen = true;
         }
         break;
     case 91:
@@ -18411,9 +17833,7 @@ bool DRW_SweptSurface::parseCode(
         m_dxfTypedFieldSeen = true;
         {
             const std::int32_t value = reader->getInt32();
-            if (value < 0
-                || (m_dxfSweepDataSizeSeen
-                    && sweepData.size() != m_dxfSweepDataSize))
+            if (value < 0)
                 return false;
             pathEntityId = static_cast<std::uint32_t>(value);
             m_dxfPathEntityIdSeen = true;
@@ -18427,16 +17847,7 @@ bool DRW_SweptSurface::parseCode(
         if (!decodeHexBytes(reader->getString(), decoded))
             return false;
         auto& destination = m_dxfPathEntityIdSeen ? pathData : sweepData;
-        const bool hasDeclaredSize = m_dxfPathEntityIdSeen
-            ? m_dxfPathDataSizeSeen : m_dxfSweepDataSizeSeen;
-        const std::uint32_t declaredSize = m_dxfPathEntityIdSeen
-            ? m_dxfPathDataSize : m_dxfSweepDataSize;
-        if (hasDeclaredSize
-            && (destination.size() > declaredSize
-                || decoded.size() > declaredSize - destination.size()))
-            return false;
-        if (!appendBytesChecked(destination, decoded,
-                                DRW::kMaxDxfBinaryPayloadBytes))
+        if (!appendBytesChecked(destination, decoded, kMaxSweepDataSize))
             return false;
         break;
     }
@@ -18534,7 +17945,7 @@ bool DRW_SweptSurface::parseCode(
         m_dxfTypedFieldSeen = true;
         {
             const std::int32_t value = reader->getInt32();
-            if (value < 0 || value > 3)
+            if (value < 0 || value > std::numeric_limits<std::uint16_t>::max())
                 return false;
             sweepAlignmentFlags = value;
         }
@@ -18545,8 +17956,7 @@ bool DRW_SweptSurface::parseCode(
         m_dxfTypedFieldSeen = true;
         {
             const std::int32_t value = reader->getInt32();
-            if (value < 0
-                || value > std::numeric_limits<std::int16_t>::max())
+            if (value < 0 || value > std::numeric_limits<std::uint16_t>::max())
                 return false;
             pathFlags = value;
         }
@@ -18555,43 +17965,37 @@ bool DRW_SweptSurface::parseCode(
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
         m_dxfTypedFieldSeen = true;
-        if (!readDxfBool(reader, solid))
-            return false;
+        solid = reader->getInt32() != 0;
         break;
     case 292:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
         m_dxfTypedFieldSeen = true;
-        if (!readDxfBool(reader, alignStart))
-            return false;
+        alignStart = reader->getInt32() != 0;
         break;
     case 293:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
         m_dxfTypedFieldSeen = true;
-        if (!readDxfBool(reader, bank))
-            return false;
+        bank = reader->getInt32() != 0;
         break;
     case 294:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
         m_dxfTypedFieldSeen = true;
-        if (!readDxfBool(reader, basePointSet))
-            return false;
+        basePointSet = reader->getInt32() != 0;
         break;
     case 295:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
         m_dxfTypedFieldSeen = true;
-        if (!readDxfBool(reader, sweepEntityTransformComputed))
-            return false;
+        sweepEntityTransformComputed = reader->getInt32() != 0;
         break;
     case 296:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
         m_dxfTypedFieldSeen = true;
-        if (!readDxfBool(reader, pathEntityTransformComputed))
-            return false;
+        pathEntityTransformComputed = reader->getInt32() != 0;
         break;
     default:
         return DRW_Surface::parseCode(code, reader);
@@ -18604,26 +18008,10 @@ bool DRW_SweptSurface::finalizeDxf() const {
         return true;
     return m_dxfInSubtype && m_dxfSweepEntityIdSeen
         && m_dxfPathEntityIdSeen
-        && (!m_dxfSweepDataSizeSeen
-            || sweepData.size() == m_dxfSweepDataSize)
-        && (!m_dxfPathDataSizeSeen
-            || pathData.size() == m_dxfPathDataSize)
-        && (m_dxfSweepTransformCount == 0
-            || m_dxfSweepTransformCount == sweepEntityTransformed.size())
-        && (m_dxfPathTransformCount == 0
-            || m_dxfPathTransformCount == pathEntityTransformed.size())
-        && (m_dxfSweepEntityTransformedCount == 0
-            || m_dxfSweepEntityTransformedCount == sweepEntityTransform.size())
-        && (m_dxfPathEntityTransformedCount == 0
-            || m_dxfPathEntityTransformedCount == pathEntityTransform.size())
-        && finiteSurfaceCoord(referenceVector)
-        && finiteSurfaceMatrix(sweepEntityTransformed)
-        && finiteSurfaceMatrix(pathEntityTransformed)
-        && finiteSurfaceMatrix(sweepEntityTransform)
-        && finiteSurfaceMatrix(pathEntityTransform)
-        && std::isfinite(draftAngle) && std::isfinite(draftStartDistance)
-        && std::isfinite(draftEndDistance) && std::isfinite(twistAngle)
-        && std::isfinite(scaleFactor) && std::isfinite(alignAngle);
+        && m_dxfSweepTransformCount == sweepEntityTransformed.size()
+        && m_dxfPathTransformCount == pathEntityTransformed.size()
+        && m_dxfSweepEntityTransformedCount == sweepEntityTransform.size()
+        && m_dxfPathEntityTransformedCount == pathEntityTransform.size();
 }
 
 bool DRW_LoftedSurface::parseCode(
@@ -18710,58 +18098,50 @@ bool DRW_LoftedSurface::parseCode(
     case 290:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
-        if (!readDxfBool(reader, arcLengthParameterization))
-            return false;
         m_dxfTypedFieldSeen = true;
+        arcLengthParameterization = reader->getInt32() != 0;
         break;
     case 291:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
-        if (!readDxfBool(reader, noTwist))
-            return false;
         m_dxfTypedFieldSeen = true;
+        noTwist = reader->getInt32() != 0;
         break;
     case 292:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
-        if (!readDxfBool(reader, alignDirection))
-            return false;
         m_dxfTypedFieldSeen = true;
+        alignDirection = reader->getInt32() != 0;
         break;
     case 293:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
-        if (!readDxfBool(reader, simpleSurfaces))
-            return false;
         m_dxfTypedFieldSeen = true;
+        simpleSurfaces = reader->getInt32() != 0;
         break;
     case 294:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
-        if (!readDxfBool(reader, closedSurfaces))
-            return false;
         m_dxfTypedFieldSeen = true;
+        closedSurfaces = reader->getInt32() != 0;
         break;
     case 295:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
-        if (!readDxfBool(reader, solid))
-            return false;
         m_dxfTypedFieldSeen = true;
+        solid = reader->getInt32() != 0;
         break;
     case 296:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
-        if (!readDxfBool(reader, ruledSurface))
-            return false;
         m_dxfTypedFieldSeen = true;
+        ruledSurface = reader->getInt32() != 0;
         break;
     case 297:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
-        if (!readDxfBool(reader, virtualGuide))
-            return false;
         m_dxfTypedFieldSeen = true;
+        virtualGuide = reader->getInt32() != 0;
         break;
     case 5:
         if (!m_dxfInSubtype)
@@ -18781,9 +18161,9 @@ bool DRW_LoftedSurface::finalizeDxf() const {
     if (!m_dxfTypedFieldSeen)
         return true;
     return m_dxfInSubtype
-        && (m_dxfTransformCount == 0
-            || m_dxfTransformCount == loftEntityTransform.size())
-        && finiteSurfaceMatrix(loftEntityTransform)
+        && m_dxfTransformCount == loftEntityTransform.size()
+        && std::all_of(loftEntityTransform.begin(), loftEntityTransform.end(),
+                       [](double value) { return std::isfinite(value); })
         && std::isfinite(startDraftAngle)
         && std::isfinite(endDraftAngle)
         && std::isfinite(startDraftMagnitude)
@@ -18807,8 +18187,7 @@ bool DRW_NurbsSurface::parseCode(
             return DRW_Surface::parseCode(code, reader);
         {
             const std::int32_t value = reader->getInt32();
-            if (value < 0
-                || value > std::numeric_limits<std::int16_t>::max())
+            if (value < 0 || value > std::numeric_limits<std::uint16_t>::max())
                 return false;
             short170 = static_cast<std::uint16_t>(value);
             m_dxfTypedFieldSeen = true;
@@ -18817,8 +18196,7 @@ bool DRW_NurbsSurface::parseCode(
     case 290:
         if (!m_dxfInSubtype)
             return DRW_Surface::parseCode(code, reader);
-        if (!readDxfBool(reader, cvHullDisplay))
-            return false;
+        cvHullDisplay = reader->getInt32() != 0;
         m_dxfTypedFieldSeen = true;
         break;
     case 10:
@@ -18936,48 +18314,24 @@ bool DRW_NurbsSurface::finalizeDxf() const {
 bool DRW_RevolvedSurface::parseCode(
         int code, const std::unique_ptr<dxfReader>& reader) {
     switch (code) {
-    case 100: {
-        const std::string marker = reader->getString();
-        if (marker == "AcDbRevolvedSurface")
-            m_dxfInSubtype = true;
-        else if (marker == "AcDbModelerGeometry"
-                 || marker == "AcDbSurface")
-            m_dxfInSubtype = false;
-        break;
-    }
-    case 310:
-        if (!m_dxfInSubtype)
-            return DRW_Surface::parseCode(code, reader);
-        {
-            std::vector<std::uint8_t> decoded;
-            if (!decodeHexBytes(reader->getString(), decoded)
-                || (m_dxfDataSizeSeen
-                    && (dxfBinaryData.size() > m_dxfDeclaredDataSize
-                        || decoded.size() > m_dxfDeclaredDataSize
-                               - dxfBinaryData.size()))
-                || !appendBytesChecked(dxfBinaryData, decoded,
-                                       DRW::kMaxDxfBinaryPayloadBytes))
-                return false;
-        }
-        break;
     case 90:
-        if (!m_dxfInSubtype)
-            return DRW_Surface::parseCode(code, reader);
-        if (!m_dxfIdSeen) {
+        if (!m_dxfClassIdSeen) {
+            const std::int32_t value = reader->getInt32();
+            if (value < 0)
+                return false;
+            classId = static_cast<std::uint32_t>(value);
+            m_dxfClassIdSeen = true;
+        } else {
             const std::int32_t value = reader->getInt32();
             if (value < 0)
                 return false;
             id = static_cast<std::uint32_t>(value);
-            m_dxfIdSeen = true;
-        } else {
-            const std::int32_t value = reader->getInt32();
-            if (value < 0 || static_cast<std::size_t>(value) >
-                                 DRW::kMaxDxfBinaryPayloadBytes
-                || m_dxfDataSizeSeen)
-                return false;
-            m_dxfDeclaredDataSize = static_cast<std::uint32_t>(value);
-            m_dxfDataSizeSeen = true;
         }
+        break;
+    case 310:
+        // Revolve data follows the subclass id; it must not join the ACIS body.
+        if (!m_dxfClassIdSeen)
+            return DRW_Surface::parseCode(code, reader);
         break;
     case 10:
         axisPoint.x = reader->getDouble();
@@ -19021,31 +18375,15 @@ bool DRW_RevolvedSurface::parseCode(
         twistAngle = reader->getDouble();
         break;
     case 290:
-        if (!readDxfBool(reader, solid))
-            return false;
+        solid = reader->getInt32() != 0;
         break;
     case 291:
-        if (!readDxfBool(reader, closeToAxis))
-            return false;
+        closeToAxis = reader->getInt32() != 0;
         break;
     default:
         return DRW_Surface::parseCode(code, reader);
     }
     return true;
-}
-
-bool DRW_RevolvedSurface::finalizeDxf() const {
-    return m_dxfInSubtype && m_dxfIdSeen
-        && (!m_dxfDataSizeSeen
-            || dxfBinaryData.size() == m_dxfDeclaredDataSize)
-        && (m_dxfDataSizeSeen || dxfBinaryData.empty())
-        && (m_dxfTransformCount == 0
-            || m_dxfTransformCount == transform.size())
-        && finiteSurfaceCoord(axisPoint) && finiteSurfaceCoord(axisVector)
-        && finiteSurfaceMatrix(transform)
-        && std::isfinite(revolveAngle) && std::isfinite(startAngle)
-        && std::isfinite(draftAngle) && std::isfinite(draftStartDistance)
-        && std::isfinite(draftEndDistance) && std::isfinite(twistAngle);
 }
 
 void DRW_Surface::resetDwgState() {
@@ -19056,7 +18394,6 @@ void DRW_Surface::resetDwgState() {
     acisEmpty = false;
     acisVersion = 0;
     rawAcisData.clear();
-    dxfPayloadChunks.clear();
     hasRawDwgBody = false;
     rawDwgBodyBitSize = 0;
     rawDwgBodyVersion = DRW::UNKNOWNV;
@@ -19078,7 +18415,6 @@ void DRW_Surface::resetDwgState() {
     case DRW::EXTRUDEDSURFACE: {
         auto *surface = static_cast<DRW_ExtrudedSurface *>(this);
         surface->classId = 0;
-        surface->dxfBinaryData.clear();
         surface->sweepVector = DRW_Coord{0.0, 0.0, 0.0};
         surface->extrudedTransform = identity();
         surface->sweepEntityTransform = identity();
@@ -19104,7 +18440,6 @@ void DRW_Surface::resetDwgState() {
         auto *surface = static_cast<DRW_RevolvedSurface *>(this);
         surface->classId = 0;
         surface->id = 0;
-        surface->dxfBinaryData.clear();
         surface->axisPoint = DRW_Coord{0.0, 0.0, 0.0};
         surface->axisVector = DRW_Coord{0.0, 0.0, 0.0};
         surface->revolveAngle = 0.0;
@@ -19777,7 +19112,7 @@ bool DRW_Dimension::parseCode(int code, const std::unique_ptr<dxfReader>& reader
         text = reader->getUtf8String();
         break;
     case 2:
-        name = reader->getString();
+        name = reader->getUtf8String();
         break;
     case 3:
         style = reader->getUtf8String();
@@ -20291,46 +19626,6 @@ bool DRW_DimRadial::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t
 // 13/14/15/40 (chord / override center / jog point / jog angle), so gate them on
 // the subclass marker (like DRW_DimArc). The chord point is stored as the radial
 // diameter point so the existing addDimRadial consumer renders center→chord.
-DRW_DimLargeRadial::DRW_DimLargeRadial(const DRW_DimLargeRadial& o)
-    : DRW_DimRadial(o), overrideCenterPoint(o.overrideCenterPoint),
-      jogPoint(o.jogPoint), jogAngle(o.jogAngle),
-      m_largeRadialSubclassSeen(false) {
-    eType = DRW::DIMRADIAL;
-}
-
-DRW_DimLargeRadial& DRW_DimLargeRadial::operator=(
-    const DRW_DimLargeRadial& o) {
-    if (this != &o) {
-        DRW_DimRadial::operator=(o);
-        overrideCenterPoint = o.overrideCenterPoint;
-        jogPoint = o.jogPoint;
-        jogAngle = o.jogAngle;
-        m_largeRadialSubclassSeen = false;
-        eType = DRW::DIMRADIAL;
-    }
-    return *this;
-}
-
-DRW_DimLargeRadial::DRW_DimLargeRadial(DRW_DimLargeRadial&& o) noexcept
-    : DRW_DimRadial(o), overrideCenterPoint(o.overrideCenterPoint),
-      jogPoint(o.jogPoint), jogAngle(o.jogAngle),
-      m_largeRadialSubclassSeen(false) {
-    eType = DRW::DIMRADIAL;
-}
-
-DRW_DimLargeRadial& DRW_DimLargeRadial::operator=(
-    DRW_DimLargeRadial&& o) noexcept {
-    if (this != &o) {
-        DRW_DimRadial::operator=(o);
-        overrideCenterPoint = o.overrideCenterPoint;
-        jogPoint = o.jogPoint;
-        jogAngle = o.jogAngle;
-        m_largeRadialSubclassSeen = false;
-        eType = DRW::DIMRADIAL;
-    }
-    return *this;
-}
-
 bool DRW_DimLargeRadial::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     if (code == 100) {
         std::string s = reader->getString();
@@ -20898,52 +20193,6 @@ bool DRW_DimAngular3p::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uin
 // ----------------------------------------------------------------------------
 // DRW_DimArc::parseCode  (DXF group-code parser)
 // ----------------------------------------------------------------------------
-DRW_DimArc::DRW_DimArc(const DRW_DimArc& o)
-    : DRW_Dimension(o), leaderPt2(o.leaderPt2),
-      arcStartAngle(o.arcStartAngle), arcEndAngle(o.arcEndAngle),
-      arcSymbol(o.arcSymbol), isPartial(o.isPartial), hasLeader(o.hasLeader),
-      m_arcSubclassSeen(false) {
-    eType = DRW::DIMARC;
-}
-
-DRW_DimArc& DRW_DimArc::operator=(const DRW_DimArc& o) {
-    if (this != &o) {
-        DRW_Dimension::operator=(o);
-        leaderPt2 = o.leaderPt2;
-        arcStartAngle = o.arcStartAngle;
-        arcEndAngle = o.arcEndAngle;
-        arcSymbol = o.arcSymbol;
-        isPartial = o.isPartial;
-        hasLeader = o.hasLeader;
-        m_arcSubclassSeen = false;
-        eType = DRW::DIMARC;
-    }
-    return *this;
-}
-
-DRW_DimArc::DRW_DimArc(DRW_DimArc&& o) noexcept
-    : DRW_Dimension(o), leaderPt2(o.leaderPt2),
-      arcStartAngle(o.arcStartAngle), arcEndAngle(o.arcEndAngle),
-      arcSymbol(o.arcSymbol), isPartial(o.isPartial), hasLeader(o.hasLeader),
-      m_arcSubclassSeen(false) {
-    eType = DRW::DIMARC;
-}
-
-DRW_DimArc& DRW_DimArc::operator=(DRW_DimArc&& o) noexcept {
-    if (this != &o) {
-        DRW_Dimension::operator=(o);
-        leaderPt2 = o.leaderPt2;
-        arcStartAngle = o.arcStartAngle;
-        arcEndAngle = o.arcEndAngle;
-        arcSymbol = o.arcSymbol;
-        isPartial = o.isPartial;
-        hasLeader = o.hasLeader;
-        m_arcSubclassSeen = false;
-        eType = DRW::DIMARC;
-    }
-    return *this;
-}
-
 bool DRW_DimArc::parseCode(int code, const std::unique_ptr<dxfReader>& reader) {
     if (code == 100) {
         std::string s = reader->getString();
@@ -21442,7 +20691,6 @@ bool DRW_MLeader::parseDxfContextCode(int code, const std::unique_ptr<dxfReader>
             if (m_dxfCtxState != 0 || reader->getString() != "CONTEXT_DATA{")
                 return false;
             m_dxfCtxState = 1;
-            m_dxfBlockTransformIndex = 0;
             return true;
         case 301:
             if (m_dxfCtxState != 1 || reader->getString() != "}")
@@ -21504,39 +20752,6 @@ bool DRW_MLeader::parseDxfContextCode(int code, const std::unique_ptr<dxfReader>
                 case 93: line->overrideFlags = reader->getInt32(); return true;
                 case 170: line->leaderType = reader->getInt32(); return true;
                 case 171: line->lineWeight = reader->getInt32(); return true;
-                case 340:
-                    line->lineTypeHandle.ref = reader->getHandleString();
-                    line->lineTypeHandle.ref64 = line->lineTypeHandle.ref;
-                    return true;
-                case 341:
-                    line->arrowHandle.ref = reader->getHandleString();
-                    line->arrowHandle.ref64 = line->arrowHandle.ref;
-                    return true;
-                case 11:
-                    line->breaks.emplace_back(
-                        DRW_Coord{reader->getDouble(), 0.0, 0.0},
-                        DRW_Coord{});
-                    return true;
-                case 21:
-                    if (!line->breaks.empty())
-                        line->breaks.back().first.y = reader->getDouble();
-                    return true;
-                case 31:
-                    if (!line->breaks.empty())
-                        line->breaks.back().first.z = reader->getDouble();
-                    return true;
-                case 12:
-                    if (!line->breaks.empty())
-                        line->breaks.back().second.x = reader->getDouble();
-                    return true;
-                case 22:
-                    if (!line->breaks.empty())
-                        line->breaks.back().second.y = reader->getDouble();
-                    return true;
-                case 32:
-                    if (!line->breaks.empty())
-                        line->breaks.back().second.z = reader->getDouble();
-                    return true;
                 default: break;
             }
             return true;                             // swallow other line codes
@@ -21556,31 +20771,6 @@ bool DRW_MLeader::parseDxfContextCode(int code, const std::unique_ptr<dxfReader>
                 case 90: root->leaderIndex = reader->getInt32(); return true;
                 case 40: root->landingDistance = reader->getDouble(); return true;
                 case 271: root->attachmentDirection = reader->getInt32(); return true;
-                case 12:
-                    root->breaks.emplace_back(
-                        DRW_Coord{reader->getDouble(), 0.0, 0.0},
-                        DRW_Coord{});
-                    return true;
-                case 22:
-                    if (!root->breaks.empty())
-                        root->breaks.back().first.y = reader->getDouble();
-                    return true;
-                case 32:
-                    if (!root->breaks.empty())
-                        root->breaks.back().first.z = reader->getDouble();
-                    return true;
-                case 13:
-                    if (!root->breaks.empty())
-                        root->breaks.back().second.x = reader->getDouble();
-                    return true;
-                case 23:
-                    if (!root->breaks.empty())
-                        root->breaks.back().second.y = reader->getDouble();
-                    return true;
-                case 33:
-                    if (!root->breaks.empty())
-                        root->breaks.back().second.z = reader->getDouble();
-                    return true;
                 default: break;
             }
             return true;                             // swallow other leader codes
@@ -21646,21 +20836,6 @@ bool DRW_MLeader::parseDxfContextCode(int code, const std::unique_ptr<dxfReader>
         case 36: context.blockScale.z = reader->getDouble(); return true;
         case 46: context.blockRotation = reader->getDouble(); return true;
         case 93: context.blockColor = reader->getInt32(); return true;
-        case 340:
-            context.textStyleHandle.ref = reader->getHandleString();
-            context.textStyleHandle.ref64 = context.textStyleHandle.ref;
-            return true;
-        case 341:
-            context.blockTableRecordHandle.ref = reader->getHandleString();
-            context.blockTableRecordHandle.ref64 =
-                context.blockTableRecordHandle.ref;
-            return true;
-        case 47:
-            if (m_dxfBlockTransformIndex >= context.blockTransform.size())
-                return false;
-            context.blockTransform[m_dxfBlockTransformIndex++] =
-                reader->getDouble();
-            return true;
         /* common tail */
         case 110: case 120: case 130:
         case 111: case 121: case 131:
@@ -21686,19 +20861,11 @@ bool DRW_MLeader::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     // mirror the DWG body parser.
     if (parseDxfContextCode(code, reader))
         return true;
-    if (code == 100) {
-        const std::string subclass = reader->getString();
-        if (subclass == "AcDbMLeader")
-            m_dxfMLeaderSubclassSeen = true;
-        return DRW_Entity::parseCode(code, reader);
-    }
     // A failed nested parse must not fall through to the permissive base
     // parser: that would silently discard malformed controls or over-limit
     // collections and still publish the entity.
     if (m_dxfCtxState != 0 || (code >= 300 && code <= 305))
-        if (!(m_dxfCtxState == 0 && code == 302 &&
-              m_dxfMLeaderSubclassSeen && !blockLabels.empty()))
-            return false;
+        return false;
     switch (code) {
     case 170: leaderType = reader->getInt32(); break;
     case 171: leaderLineWeight = reader->getInt32(); break;
@@ -21727,77 +20894,6 @@ bool DRW_MLeader::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     case 293: isAnnotative = (reader->getInt32() != 0); break;
     case 294: isTextDirectionNegative = (reader->getInt32() != 0); break;
     case 295: leaderExtendedToText = (reader->getInt32() != 0); break;
-    case 340:
-        styleHandle.ref = reader->getHandleString();
-        styleHandle.ref64 = styleHandle.ref;
-        break;
-    case 341:
-        leaderLineTypeHandle.ref = reader->getHandleString();
-        leaderLineTypeHandle.ref64 = leaderLineTypeHandle.ref;
-        break;
-    case 342:
-        arrowHeadHandle.ref = reader->getHandleString();
-        arrowHeadHandle.ref64 = arrowHeadHandle.ref;
-        break;
-    case 343:
-        styleTextStyleHandle.ref = reader->getHandleString();
-        styleTextStyleHandle.ref64 = styleTextStyleHandle.ref;
-        break;
-    case 344:
-        styleBlockHandle.ref = reader->getHandleString();
-        styleBlockHandle.ref64 = styleBlockHandle.ref;
-        break;
-    case 10:
-        styleBlockScale.x = reader->getDouble();
-        break;
-    case 20:
-        styleBlockScale.y = reader->getDouble();
-        break;
-    case 30:
-        styleBlockScale.z = reader->getDouble();
-        break;
-    case 270:
-        classVersion = reader->getInt32();
-        break;
-    case 94: {
-        if (arrowHeads.size() >= kMaxLeaderLines)
-            return false;
-        ArrowHeadEntry entry;
-        entry.isDefault = reader->getInt32() != 0;
-        arrowHeads.push_back(entry);
-        break;
-    }
-    case 345:
-        if (arrowHeads.empty())
-            return false;
-        arrowHeads.back().handle.ref = reader->getHandleString();
-        arrowHeads.back().handle.ref64 = arrowHeads.back().handle.ref;
-        break;
-    case 330:
-        if (!m_dxfMLeaderSubclassSeen)
-            return DRW_Entity::parseCode(code, reader);
-        if (blockLabels.size() >= kMaxLeaderLines)
-            return false;
-        blockLabels.emplace_back();
-        blockLabels.back().attDefHandle.ref = reader->getHandleString();
-        blockLabels.back().attDefHandle.ref64 =
-            blockLabels.back().attDefHandle.ref;
-        break;
-    case 302:
-        if (blockLabels.empty())
-            return false;
-        blockLabels.back().labelText = reader->getUtf8String();
-        break;
-    case 177:
-        if (blockLabels.empty())
-            return false;
-        blockLabels.back().uiIndex = reader->getInt32();
-        break;
-    case 44:
-        if (blockLabels.empty())
-            return false;
-        blockLabels.back().width = reader->getDouble();
-        break;
     default:
         return DRW_Entity::parseCode(code, reader);
     }
@@ -22207,87 +21303,6 @@ static bool encodeMLeaderAnnotContext(DRW::Version version, dwgBufferW *buf,
     return true;
 }
 
-DRW_MLeader::DRW_MLeader(const DRW_MLeader& o)
-    : DRW_Entity(o), context(o.context), classVersion(o.classVersion),
-      styleHandle(o.styleHandle), overrideFlags(o.overrideFlags),
-      leaderType(o.leaderType), leaderColor(o.leaderColor),
-      leaderLineTypeHandle(o.leaderLineTypeHandle),
-      leaderLineWeight(o.leaderLineWeight),
-      landingEnabled(o.landingEnabled), doglegEnabled(o.doglegEnabled),
-      landingDistance(o.landingDistance), arrowHeadHandle(o.arrowHeadHandle),
-      defaultArrowHeadSize(o.defaultArrowHeadSize),
-      styleContentType(o.styleContentType),
-      styleTextStyleHandle(o.styleTextStyleHandle),
-      styleLeftAttach(o.styleLeftAttach), styleRightAttach(o.styleRightAttach),
-      styleTextAngleType(o.styleTextAngleType), unknown175(o.unknown175),
-      styleTextColor(o.styleTextColor),
-      styleTextFrameEnabled(o.styleTextFrameEnabled),
-      styleBlockHandle(o.styleBlockHandle), styleBlockColor(o.styleBlockColor),
-      styleBlockScale(o.styleBlockScale),
-      styleBlockRotation(o.styleBlockRotation),
-      styleAttachmentType(o.styleAttachmentType), isAnnotative(o.isAnnotative),
-      arrowHeads(o.arrowHeads), blockLabels(o.blockLabels),
-      isTextDirectionNegative(o.isTextDirectionNegative), ipeAlign(o.ipeAlign),
-      justification(o.justification), scaleFactor(o.scaleFactor),
-      attachmentDirection(o.attachmentDirection),
-      styleTopAttach(o.styleTopAttach), styleBottomAttach(o.styleBottomAttach),
-      leaderExtendedToText(o.leaderExtendedToText), m_dxfCtxState(0),
-      m_dxfBlockTransformIndex(0), m_dxfMLeaderSubclassSeen(false) {}
-
-DRW_MLeader& DRW_MLeader::operator=(const DRW_MLeader& o) {
-    if (this != &o) {
-        DRW_Entity::operator=(o);
-        context = o.context;
-        classVersion = o.classVersion;
-        styleHandle = o.styleHandle;
-        overrideFlags = o.overrideFlags;
-        leaderType = o.leaderType;
-        leaderColor = o.leaderColor;
-        leaderLineTypeHandle = o.leaderLineTypeHandle;
-        leaderLineWeight = o.leaderLineWeight;
-        landingEnabled = o.landingEnabled;
-        doglegEnabled = o.doglegEnabled;
-        landingDistance = o.landingDistance;
-        arrowHeadHandle = o.arrowHeadHandle;
-        defaultArrowHeadSize = o.defaultArrowHeadSize;
-        styleContentType = o.styleContentType;
-        styleTextStyleHandle = o.styleTextStyleHandle;
-        styleLeftAttach = o.styleLeftAttach;
-        styleRightAttach = o.styleRightAttach;
-        styleTextAngleType = o.styleTextAngleType;
-        unknown175 = o.unknown175;
-        styleTextColor = o.styleTextColor;
-        styleTextFrameEnabled = o.styleTextFrameEnabled;
-        styleBlockHandle = o.styleBlockHandle;
-        styleBlockColor = o.styleBlockColor;
-        styleBlockScale = o.styleBlockScale;
-        styleBlockRotation = o.styleBlockRotation;
-        styleAttachmentType = o.styleAttachmentType;
-        isAnnotative = o.isAnnotative;
-        arrowHeads = o.arrowHeads;
-        blockLabels = o.blockLabels;
-        isTextDirectionNegative = o.isTextDirectionNegative;
-        ipeAlign = o.ipeAlign;
-        justification = o.justification;
-        scaleFactor = o.scaleFactor;
-        attachmentDirection = o.attachmentDirection;
-        styleTopAttach = o.styleTopAttach;
-        styleBottomAttach = o.styleBottomAttach;
-        leaderExtendedToText = o.leaderExtendedToText;
-
-        // These fields only describe an in-progress DXF CONTEXT_DATA walk.
-        // A copied model is a fresh parse destination, never a continuation
-        // of the source or destination parser state.
-        m_dxfCtxState = 0;
-        m_dxfBlockTransformIndex = 0;
-        m_dxfMLeaderSubclassSeen = false;
-    }
-    return *this;
-}
-
-DRW_MLeader::DRW_MLeader(DRW_MLeader&&) noexcept = default;
-DRW_MLeader& DRW_MLeader::operator=(DRW_MLeader&&) noexcept = default;
-
 void DRW_MLeader::resetDwgState() {
     DRW_Entity::reset();
     context = DRW_MLeaderAnnotContext{};
@@ -22328,85 +21343,6 @@ void DRW_MLeader::resetDwgState() {
     styleBottomAttach = 0;
     leaderExtendedToText = false;
     m_dxfCtxState = 0;
-    m_dxfBlockTransformIndex = 0;
-    m_dxfMLeaderSubclassSeen = false;
-}
-
-bool DRW_MLeader::validateDxf() const {
-    const auto finiteCoord = [](const DRW_Coord &value) {
-        return std::isfinite(value.x) && std::isfinite(value.y) &&
-               std::isfinite(value.z);
-    };
-    const auto finiteBreaks = [&finiteCoord](
-                                  const auto &breaks) {
-        if (breaks.size() > static_cast<std::size_t>(kMaxLeaderPoints))
-            return false;
-        return std::all_of(
-            breaks.cbegin(), breaks.cend(),
-            [&finiteCoord](const auto &pair) {
-                return finiteCoord(pair.first) && finiteCoord(pair.second);
-            });
-    };
-    if (context.roots.size() > kMaxRoots ||
-        context.textLabel.size() > kMaxTableStringBytes ||
-        !std::isfinite(context.overallScale) ||
-        !finiteCoord(context.contentBasePoint) ||
-        !std::isfinite(context.textHeight) ||
-        !std::isfinite(context.arrowHeadSize) ||
-        !std::isfinite(context.landingGap) ||
-        !finiteCoord(context.textNormal) ||
-        !finiteCoord(context.textLocation) ||
-        !finiteCoord(context.textDirection) ||
-        !std::isfinite(context.textRotation) ||
-        !std::isfinite(context.boundaryWidth) ||
-        !std::isfinite(context.boundaryHeight) ||
-        !std::isfinite(context.lineSpacingFactor) ||
-        !std::isfinite(context.bgScaleFactor) ||
-        !std::isfinite(context.columnWidth) ||
-        !std::isfinite(context.columnGutter) ||
-        context.columnSizes.size() > kMaxLeaderPoints ||
-        !std::all_of(context.columnSizes.cbegin(), context.columnSizes.cend(),
-                     [](double value) { return std::isfinite(value); }) ||
-        !finiteCoord(context.blockNormal) ||
-        !finiteCoord(context.blockLocation) ||
-        !finiteCoord(context.blockScale) ||
-        !std::isfinite(context.blockRotation) ||
-        !std::all_of(context.blockTransform.cbegin(),
-                     context.blockTransform.cend(),
-                     [](double value) { return std::isfinite(value); }) ||
-        arrowHeads.size() > kMaxLeaderLines ||
-        blockLabels.size() > kMaxLeaderLines ||
-        !finiteCoord(context.basePoint) || !finiteCoord(context.baseDirection) ||
-        !finiteCoord(context.baseVertical) || !std::isfinite(landingDistance) ||
-        !std::isfinite(defaultArrowHeadSize) ||
-        !std::isfinite(styleBlockRotation) || !std::isfinite(scaleFactor) ||
-        !finiteCoord(styleBlockScale)) {
-        return false;
-    }
-    for (const BlockLabelEntry &entry : blockLabels) {
-        if (entry.labelText.size() > kMaxTableStringBytes
-            || !std::isfinite(entry.width))
-            return false;
-    }
-    for (const DRW_MLeaderRoot &root : context.roots) {
-        if (!finiteCoord(root.connectionPoint) ||
-            !finiteCoord(root.direction) || !finiteBreaks(root.breaks) ||
-            root.leaderLines.size() > kMaxLeaderLines ||
-            !std::isfinite(root.landingDistance)) {
-            return false;
-        }
-        for (const DRW_MLeaderLeaderLine &line : root.leaderLines) {
-            if (line.points.size() > kMaxLeaderPoints ||
-                !std::all_of(line.points.cbegin(), line.points.cend(),
-                             [&finiteCoord](const DRW_Coord &point) {
-                                 return finiteCoord(point);
-                             }) ||
-                !finiteBreaks(line.breaks) || !std::isfinite(line.arrowSize)) {
-                return false;
-            }
-        }
-    }
-    return true;
 }
 
 bool DRW_MLeader::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs){
@@ -23151,8 +22087,12 @@ bool DRW_Viewport::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t 
     if (!ret || !buf->isGood() || !sBuf->isGood())
         return fail();
 
+    // R13-R2004 keep the handle stream inline (sBuf aliases buf), so by this
+    // point sBuf has necessarily moved past stringEndBit into the handle
+    // data; only R2007+ has a detached string stream to bound here (see the
+    // identical guard in DRW_Block::parseDwg).
     if (!buf->isGood() || !sBuf->isGood()
-        || currentDwgBit(sBuf) > stringEndBit)
+        || (version > DRW::AC1018 && currentDwgBit(sBuf) > stringEndBit))
         return fail();
 
     dwgBuffer handleProbe = buf->forkIndependent();
@@ -23592,60 +22532,3 @@ bool DRW_Viewport::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_
 
     return buf->isGood() && sb->isGood() && hb->isGood();
 }
-
-DRW_Leader::DRW_Leader(const DRW_Leader& o)
-    : DRW_Entity(o), style(o.style), arrow(o.arrow), leadertype(o.leadertype),
-      flag(o.flag), hookline(o.hookline), hookflag(o.hookflag),
-      textheight(o.textheight), textwidth(o.textwidth), vertnum(o.vertnum),
-      coloruse(o.coloruse), annotHandle(o.annotHandle), origin(o.origin),
-      extrusionPoint(o.extrusionPoint), horizdir(o.horizdir),
-      offsetblock(o.offsetblock), offsettext(o.offsettext),
-      // The count-seen marker belongs to an in-progress DXF parse and must
-      // not make a copied, otherwise complete model fail validation.
-      hasVertexCount(false), dimStyleH(o.dimStyleH),
-      AnnotH(o.AnnotH) {
-    eType = DRW::LEADER;
-    vertexlist.reserve(o.vertexlist.size());
-    for (const auto& vertex : o.vertexlist)
-        vertexlist.push_back(
-            vertex ? std::make_shared<DRW_Coord>(*vertex) : nullptr);
-    vertexpoint.reset();
-}
-
-DRW_Leader& DRW_Leader::operator=(const DRW_Leader& o) {
-    if (this != &o) {
-        DRW_Entity::operator=(o);
-        style = o.style;
-        arrow = o.arrow;
-        leadertype = o.leadertype;
-        flag = o.flag;
-        hookline = o.hookline;
-        hookflag = o.hookflag;
-        textheight = o.textheight;
-        textwidth = o.textwidth;
-        vertnum = o.vertnum;
-        coloruse = o.coloruse;
-        annotHandle = o.annotHandle;
-        origin = o.origin;
-        extrusionPoint = o.extrusionPoint;
-        horizdir = o.horizdir;
-        offsetblock = o.offsetblock;
-        offsettext = o.offsettext;
-        // Assignment also starts a fresh DXF parse walk; persisted vertex
-        // coordinates and the declared count remain available for callers.
-        hasVertexCount = false;
-        dimStyleH = o.dimStyleH;
-        AnnotH = o.AnnotH;
-        std::vector<std::shared_ptr<DRW_Coord>> copies;
-        copies.reserve(o.vertexlist.size());
-        for (const auto& vertex : o.vertexlist)
-            copies.push_back(
-                vertex ? std::make_shared<DRW_Coord>(*vertex) : nullptr);
-        vertexlist.swap(copies);
-        vertexpoint.reset();
-    }
-    return *this;
-}
-
-DRW_Leader::DRW_Leader(DRW_Leader&&) noexcept = default;
-DRW_Leader& DRW_Leader::operator=(DRW_Leader&&) noexcept = default;

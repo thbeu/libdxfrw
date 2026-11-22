@@ -146,11 +146,11 @@ class DRW_Entity {
 public:
     //initializes default values
 	DRW_Entity() = default;
-	DRW_Entity(const DRW_Entity& rhs);
-	DRW_Entity& operator=(const DRW_Entity& rhs);
-	DRW_Entity(DRW_Entity&&) noexcept = default;
-	DRW_Entity& operator=(DRW_Entity&&) noexcept = default;
 	virtual ~DRW_Entity() = default;
+
+	//removed copy/move ctors
+	// looks like the potential issue is the "curr" pointer is reset in previous
+	// versions during copy ctor
 
 	void reset() {
 		extData.clear();
@@ -315,6 +315,17 @@ public:
         hasDsData = value ? 1 : 0;
     }
 
+    //! A VERTEX or SEQEND's own layer, linetype and color default to "0",
+    //! BYLAYER and ByLayer -- construction never sets them from its owning
+    //! POLYLINE or INSERT. Across a large DXF corpus these three always
+    //! equal the owner's (lineweight does not: real files never carry an
+    //! explicit one on either record, so it is left alone here).
+    void copyPresentationFrom(const DRW_Entity &owner) {
+        layer = owner.layer;
+        lineType = owner.lineType;
+        color = owner.color;
+    }
+
     //! Values decoded from the common DWG entity handle tail.
     [[nodiscard]] std::int32_t dwgReactorCount() const noexcept {
         return numReactors;
@@ -366,6 +377,8 @@ public:
         std::uint32_t handleRef{0};
         std::uint64_t rawHandleRef{0};
         bool useRawHandleRef{false};
+        // Writing only: omit this APPID's entire data group.
+        bool leftOut{false};
     };
     std::vector<PendingHandleRef> pendingAppIdResolutions;
     std::vector<PendingHandleRef> pendingLayerRefResolutions;
@@ -378,6 +391,7 @@ public:
         std::uint16_t codePage, dwgBufferW& output);
 
 protected: //only for read dwg
+    bool m_dwgWriteExplicitLinks{false}; // R2000 writer owns final chain endpoints.
     std::uint8_t haveNextLinks = 0; //R13..R2002 nolinks (no prev/next chain when 1) //B
     std::uint8_t hasDsData = 0; //R2013+ has_ds_data: 1 advertises inline ACIS SAB datastore //B
     std::uint8_t plotFlags = 0; //presence of plot style //BB
@@ -398,21 +412,21 @@ protected: //only for read dwg
 	std::uint8_t xDictFlag = 0;
 	std::int32_t numReactors = 0; //
 	bool commonLinkTailValidated = false;
-	std::uint32_t objSize {0};  //RL 32bits object data size in bits
+	// RL 32bits object data size in bits. R2000/R2004 read it first thing,
+	// R13/R14 only later in the common header (after the graphics data),
+	// and R2010+ derive it from the frame. Until it has been read every
+	// bound derived from it (proxyEntityEndBit) must see 0, which means "the
+	// whole frame": never leave it indeterminate.
+	std::uint32_t objSize{0};
 	// End of the common/entity data portion. R2007+ stores the string stream
 	// after this boundary but still includes it in objSize.
     std::uint64_t dwgDataEndBit = 0;
-    std::int16_t oType {0};
+    std::int16_t oType{0};
 	// Writer-only EED name resolutions. They are rebuilt by dwgWriter15 for
 	// every output entity after APPID/LAYER table handles are known.
 	std::vector<PendingHandleRef> dwgEedAppIdWriteRefs;
 	std::vector<PendingHandleRef> dwgEedLayerWriteRefs;
 	std::uint16_t dwgEedCodePage {30};
-
-    // Copy entity-owned XDATA variants instead of retaining the source's
-    // shared_ptr instances. Parser-side EED resolution can mutate a variant
-    // after a model has been copied, so copied entities must not share it.
-    void copyExtDataFrom(const DRW_Entity& source);
 
 private:
 	void init(DRW_Entity const& rhs);
@@ -809,8 +823,6 @@ struct DRW_ModelerPayloadRange {
     Kind m_kind = Kind::UnknownTail;
     Section m_section = Section::Unknown;
     size_t m_offset = 0;
-    //! Source bit offset within m_offset's byte (0..7), for DWG bit streams.
-    std::uint8_t m_bitOffset = 0;
     size_t m_length = 0;
     size_t m_declaredByteSize = 0;
     Consistency m_consistency = Consistency::Unknown;
@@ -819,18 +831,6 @@ struct DRW_ModelerPayloadRange {
 };
 
 //! Opaque ACIS/SAB modeler geometry entity shell (REGION, 3DSOLID, BODY).
-//! A DXF modeler payload chunk is a view into the owning entity's bounded ACIS
-//! byte buffer. Group-code/order metadata keeps text groups distinct from
-//! binary chunks without duplicating payload storage.
-struct DRW_ModelerPayloadChunk {
-    DRW_ModelerPayloadChunk(int code, std::size_t offset, std::size_t length)
-        : m_groupCode(code), m_offset(offset), m_length(length) {}
-
-    int m_groupCode;
-    std::size_t m_offset;
-    std::size_t m_length;
-};
-
 class DRW_ModelerGeometry : public DRW_Entity {
     SETENTFRIENDS
 public:
@@ -845,22 +845,7 @@ protected:
     bool parseDwg(DRW::Version v, dwgBuffer *buf, std::uint32_t bs=0) override;
 
 public:
-    //! Effective ACIS carrier version. For an exact handle-linked R2013+ SAB
-    //! record, this is normalized to 2 from its "ACIS BinaryFile" signature;
-    //! the complete DWG entity-frame bytes remain separately available below.
     std::uint16_t m_modelerVersion = 0;
-    //! Presence/value of the R2013+ AcDbModelerGeometry group-290 field.
-    //! Retained as a DXF shell field only; its producer-specific meaning is
-    //! intentionally not inferred here.
-    bool m_hasDxfModelerFlag = false;
-    bool m_dxfModelerFlag = false;
-    //! Presence/value of the R2013+ AcDbModelerGeometry group-2 identifier.
-    //! The identifier is preserved verbatim and is not treated as a handle.
-    bool m_hasDxfModelerUid = false;
-    std::string m_dxfModelerUid;
-    //! Source DWG revision for a payload extracted with an exact versioned
-    //! layout. UNKNOWN means no DWG payload has been qualified for re-emission.
-    DRW::Version m_dwgSourceVersion = DRW::UNKNOWNV;
     std::uint32_t m_bodyBitSize = 0;
     std::uint32_t m_objectSize = 0;
     bool m_isEmpty = false;
@@ -869,45 +854,18 @@ public:
     bool m_hasWireframe = false;
     std::uint32_t m_historyHandle = 0;
     std::vector<std::uint8_t> m_rawBytes;
-    //! Exact SAT/SAB bytes extracted from a qualified DWG modeler frame.
-    //! SAT v1 has its block obfuscation removed; SAB v2 is retained bytewise.
-    //! Kept separate from m_rawBytes, which may hold DXF text or the retained
-    //! complete DWG object frame (m_objectSize bytes) for replay.
-    std::vector<std::uint8_t> m_dwgAcisPayload;
-    //! DXF group order/type for m_rawBytes; does not classify DWG frame bytes.
-    std::vector<DRW_ModelerPayloadChunk> m_dxfPayloadChunks;
     std::vector<DRW_ModelerPayloadRange> m_payloadRanges;
 
-    //! Lazily-decoded ACIS wireframe from an identified payload carrier.
+    //! Lazily-decoded ACIS wireframe (from m_rawBytes SAB payload).
     DRW_AcisBrep m_wireframe;
     bool m_wireframeDecoded = false;
-    //! Decode an identified ACIS wireframe on demand. Idempotent; never throws.
+    //! Decode the SAB wireframe from m_rawBytes on demand. Idempotent; never throws.
     bool decodeWireframe() {
         if (!m_wireframeDecoded) {
             m_wireframeDecoded = true;
-            const std::vector<std::uint8_t>* payload = nullptr;
-            if (hasDataStorageRecord) {
-                payload = &dataStorageData;
-            } else if (!m_dwgAcisPayload.empty()) {
-                payload = &m_dwgAcisPayload;
-            } else if (m_objectSize == 0 && m_bodyBitSize == 0) {
-                // DXF owns an inline modeler payload in m_rawBytes. DWG
-                // payloads use m_dwgAcisPayload instead.
-                payload = &m_rawBytes;
-            }
-            static constexpr char sabSignature[] = "ACIS BinaryFile";
-            const std::size_t signatureSize = sizeof(sabSignature) - 1u;
-            bool isSab = payload != nullptr
-                && payload->size() >= signatureSize;
-            for (std::size_t i = 0; isSab && i < signatureSize; ++i) {
-                isSab = (*payload)[i]
-                    == static_cast<std::uint8_t>(sabSignature[i]);
-            }
-            // SAT text (including de-obfuscated DWG v1 blocks) is opaque to
-            // the SAB wireframe decoder. Only its explicit binary signature
-            // may enter that decoder.
-            if (isSab)
-                drw_decodeAcisWireframe(*payload, m_wireframe);
+            const std::vector<std::uint8_t>& payload =
+                hasDataStorageRecord ? dataStorageData : m_rawBytes;
+            drw_decodeAcisWireframe(payload, m_wireframe);
         }
         return !m_wireframe.empty();
     }
@@ -925,33 +883,6 @@ class DRW_Mesh : public DRW_Entity {
     SETENTFRIENDS
 public:
     DRW_Mesh() { eType = DRW::MESH; }
-    DRW_Mesh(const DRW_Mesh& o): DRW_Entity(o),
-        version(o.version), blendCrease(o.blendCrease),
-        subdivisionLevel(o.subdivisionLevel), subdivVertices(o.subdivVertices),
-        vertices(o.vertices), faces(o.faces), edges(o.edges),
-        creases(o.creases), unknown(o.unknown),
-        propertyOverrides(o.propertyOverrides) {
-        eType = DRW::MESH;
-        resetDxfParserState();
-    }
-    DRW_Mesh& operator=(const DRW_Mesh& o) {
-        if (this != &o) {
-            DRW_Entity::operator=(o);
-            version = o.version;
-            blendCrease = o.blendCrease;
-            subdivisionLevel = o.subdivisionLevel;
-            subdivVertices = o.subdivVertices;
-            vertices = o.vertices;
-            faces = o.faces;
-            edges = o.edges;
-            creases = o.creases;
-            unknown = o.unknown;
-            propertyOverrides = o.propertyOverrides;
-            eType = DRW::MESH;
-            resetDxfParserState();
-        }
-        return *this;
-    }
     static constexpr std::uint16_t kDwgClassNum = 520; /*!< AcDbSubDMesh DWG custom class id */
     static constexpr std::int32_t kMaxMeshItems = 100000;
     void applyExtrusion() override {}
@@ -992,19 +923,6 @@ private:
     std::int32_t m_dxfOverrideEntityCount = -1;
     std::int32_t m_dxfOverridePropertyCount = -1;
 
-    void resetDxfParserState() noexcept {
-        m_dxfMeshSubclassSeen = false;
-        m_dxfState = 0;
-        m_dxfVertexCount = -1;
-        m_dxfFaceItemsRemaining = -1;
-        m_dxfEdgeValuesRemaining = -1;
-        m_dxfCreaseValuesRemaining = -1;
-        m_dxfPending = 0;
-        m_dxfEdgeFrom = -1;
-        m_dxfOverrideEntityCount = -1;
-        m_dxfOverridePropertyCount = -1;
-    }
-
     [[nodiscard]] bool validateGeometry() const;
     [[nodiscard]] bool validateDxf() const;
     [[nodiscard]] bool validateDxfOutput() const;
@@ -1036,11 +954,9 @@ public:
     std::uint16_t m_shapeIndex = 0;
     DRW_Coord m_extrusion {0.0, 0.0, 1.0};
     std::uint32_t m_shapeFileHandle = 0;
-    std::string m_styleName;  /*!< name of the SHAPEFILE/STYLE record (DXF code 2);
-                                   resolved from m_shapeFileHandle on DWG read. The
-                                   DWG stores only m_shapeIndex; the per-glyph name
-                                   lives in the external .shx, so DXF round-trips the
-                                   style-record name (as libredwg/ACadSharp do). */
+    std::string m_styleName;  /*!< DXF glyph name (code 2). On DWG read this holds
+                                   the STYLE name, not the glyph name; the caller
+                                   needs the external SHX to resolve m_shapeIndex. */
     std::uint32_t m_objectSize = 0;
     std::uint32_t m_bodyBitSize = 0;
     std::vector<std::uint8_t> m_rawBytes;
@@ -1054,50 +970,6 @@ public:
 
     DRW_Ole2Frame() {
         eType = DRW::OLE2FRAME;
-    }
-    DRW_Ole2Frame(const DRW_Ole2Frame& o): DRW_Entity(o),
-        m_flags(o.m_flags), m_mode(o.m_mode),
-        m_declaredPayloadLength(o.m_declaredPayloadLength),
-        m_payloadByteCount(o.m_payloadByteCount),
-        m_payloadStartBit(o.m_payloadStartBit),
-        m_payloadPresent(o.m_payloadPresent),
-        m_payloadTruncated(o.m_payloadTruncated),
-        m_payloadTooLarge(o.m_payloadTooLarge),
-        m_hasR2000TrailingByte(o.m_hasR2000TrailingByte),
-        m_r2000TrailingByte(o.m_r2000TrailingByte),
-        m_lockAspect(o.m_lockAspect), m_dxfPayloadLengthSpecified(false),
-        m_objectSize(o.m_objectSize), m_bodyBitSize(o.m_bodyBitSize),
-        m_rawBytes(o.m_rawBytes), m_payloadBytes(o.m_payloadBytes),
-        m_oleVersion(o.m_oleVersion), m_oleClient(o.m_oleClient),
-        m_pt1(o.m_pt1), m_pt2(o.m_pt2) {
-        eType = DRW::OLE2FRAME;
-    }
-    DRW_Ole2Frame& operator=(const DRW_Ole2Frame& o) {
-        if (this != &o) {
-            DRW_Entity::operator=(o);
-            m_flags = o.m_flags;
-            m_mode = o.m_mode;
-            m_declaredPayloadLength = o.m_declaredPayloadLength;
-            m_payloadByteCount = o.m_payloadByteCount;
-            m_payloadStartBit = o.m_payloadStartBit;
-            m_payloadPresent = o.m_payloadPresent;
-            m_payloadTruncated = o.m_payloadTruncated;
-            m_payloadTooLarge = o.m_payloadTooLarge;
-            m_hasR2000TrailingByte = o.m_hasR2000TrailingByte;
-            m_r2000TrailingByte = o.m_r2000TrailingByte;
-            m_lockAspect = o.m_lockAspect;
-            m_dxfPayloadLengthSpecified = false;
-            m_objectSize = o.m_objectSize;
-            m_bodyBitSize = o.m_bodyBitSize;
-            m_rawBytes = o.m_rawBytes;
-            m_payloadBytes = o.m_payloadBytes;
-            m_oleVersion = o.m_oleVersion;
-            m_oleClient = o.m_oleClient;
-            m_pt1 = o.m_pt1;
-            m_pt2 = o.m_pt2;
-            eType = DRW::OLE2FRAME;
-        }
-        return *this;
     }
     void applyExtrusion() override {}
 
@@ -1146,37 +1018,6 @@ public:
 
     DRW_OleFrame() {
         eType = DRW::OLEFRAME;
-    }
-    DRW_OleFrame(const DRW_OleFrame& o): DRW_Entity(o),
-        m_flags(o.m_flags), m_mode(o.m_mode),
-        m_declaredPayloadLength(o.m_declaredPayloadLength),
-        m_payloadByteCount(o.m_payloadByteCount),
-        m_payloadPresent(o.m_payloadPresent),
-        m_payloadTruncated(o.m_payloadTruncated),
-        m_payloadTooLarge(o.m_payloadTooLarge),
-        m_dxfPayloadLengthSpecified(false),
-        m_objectSize(o.m_objectSize), m_bodyBitSize(o.m_bodyBitSize),
-        m_rawBytes(o.m_rawBytes), m_payloadBytes(o.m_payloadBytes) {
-        eType = DRW::OLEFRAME;
-    }
-    DRW_OleFrame& operator=(const DRW_OleFrame& o) {
-        if (this != &o) {
-            DRW_Entity::operator=(o);
-            m_flags = o.m_flags;
-            m_mode = o.m_mode;
-            m_declaredPayloadLength = o.m_declaredPayloadLength;
-            m_payloadByteCount = o.m_payloadByteCount;
-            m_payloadPresent = o.m_payloadPresent;
-            m_payloadTruncated = o.m_payloadTruncated;
-            m_payloadTooLarge = o.m_payloadTooLarge;
-            m_dxfPayloadLengthSpecified = false;
-            m_objectSize = o.m_objectSize;
-            m_bodyBitSize = o.m_bodyBitSize;
-            m_rawBytes = o.m_rawBytes;
-            m_payloadBytes = o.m_payloadBytes;
-            eType = DRW::OLEFRAME;
-        }
-        return *this;
     }
     void applyExtrusion() override {}
 
@@ -1344,36 +1185,6 @@ public:
     DRW_SectionObject() {
         eType = DRW::SECTION;
     }
-    DRW_SectionObject(const DRW_SectionObject& o): DRW_Entity(o),
-        m_state(o.m_state), m_flags(o.m_flags), m_name(o.m_name),
-        m_vertDir(o.m_vertDir), m_topHeight(o.m_topHeight),
-        m_bottomHeight(o.m_bottomHeight),
-        m_indicatorAlpha(o.m_indicatorAlpha),
-        m_indicatorColor(o.m_indicatorColor), m_verts(o.m_verts),
-        m_blVerts(o.m_blVerts),
-        m_sectionSettingsHandle(o.m_sectionSettingsHandle) {
-        eType = DRW::SECTION;
-        m_dxfInBody = false;
-    }
-    DRW_SectionObject& operator=(const DRW_SectionObject& o) {
-        if (this != &o) {
-            DRW_Entity::operator=(o);
-            m_state = o.m_state;
-            m_flags = o.m_flags;
-            m_name = o.m_name;
-            m_vertDir = o.m_vertDir;
-            m_topHeight = o.m_topHeight;
-            m_bottomHeight = o.m_bottomHeight;
-            m_indicatorAlpha = o.m_indicatorAlpha;
-            m_indicatorColor = o.m_indicatorColor;
-            m_verts = o.m_verts;
-            m_blVerts = o.m_blVerts;
-            m_sectionSettingsHandle = o.m_sectionSettingsHandle;
-            eType = DRW::SECTION;
-            m_dxfInBody = false;
-        }
-        return *this;
-    }
     void applyExtrusion() override {}
 
 protected:
@@ -1492,10 +1303,6 @@ public:
         colspace = 0;
         rowspace = 0;
     }
-    DRW_Insert(const DRW_Insert&);
-    DRW_Insert& operator=(const DRW_Insert&);
-    DRW_Insert(DRW_Insert&&) noexcept;
-    DRW_Insert& operator=(DRW_Insert&&) noexcept;
 
 protected:
     void resetDwgState();
@@ -1625,29 +1432,6 @@ public:
     DRW_Table() {
         eType = DRW::TABLE;
     }
-    DRW_Table(const DRW_Table& o): DRW_Insert(o),
-        m_valueFlag(o.m_valueFlag),
-        m_horizontalDirection(o.m_horizontalDirection),
-        m_hasSemanticContent(o.m_hasSemanticContent),
-        m_semanticContentComplete(o.m_semanticContentComplete),
-        m_tableStyleHandle(o.m_tableStyleHandle), m_content(o.m_content) {
-        eType = DRW::TABLE;
-        resetDxfParserState();
-    }
-    DRW_Table& operator=(const DRW_Table& o) {
-        if (this != &o) {
-            DRW_Insert::operator=(o);
-            m_valueFlag = o.m_valueFlag;
-            m_horizontalDirection = o.m_horizontalDirection;
-            m_hasSemanticContent = o.m_hasSemanticContent;
-            m_semanticContentComplete = o.m_semanticContentComplete;
-            m_tableStyleHandle = o.m_tableStyleHandle;
-            m_content = o.m_content;
-            eType = DRW::TABLE;
-            resetDxfParserState();
-        }
-        return *this;
-    }
 
 protected:
     void resetDwgState();
@@ -1677,17 +1461,6 @@ private:
     std::size_t m_dxfNextCell = 0;
     int m_dxfCurrentCell = -1;
     bool m_dxfInCellValue = false;
-
-    void resetDxfParserState() noexcept {
-        m_dxfSubclass = DxfSubclass::Entity;
-        m_dxfRowsExpected = -1;
-        m_dxfColumnsExpected = -1;
-        m_dxfRowHeightsRead = 0;
-        m_dxfColumnWidthsRead = 0;
-        m_dxfNextCell = 0;
-        m_dxfCurrentCell = -1;
-        m_dxfInCellValue = false;
-    }
 };
 
 //! Class to handle standalone TABLECONTENT (AcDbTableContent) objects.
@@ -1735,10 +1508,14 @@ public:
         for (const auto& vertex : p.vertlist)
             this->vertlist.push_back(
                 vertex ? std::make_shared<DRW_Vertex2D>(*vertex) : nullptr);
-        // The base copy preserves scalar parser state; clone the mutable
-        // XDATA values so parseAttribs cannot affect the source entity.
-        m_dxfVertexCountSeen = false;
-        copyExtDataFrom(p);
+        // Deep-copy the base extData too: the implicit DRW_Entity(p) base copy
+        // shallow-copies the shared_ptr XDATA variants, but parseAttribs mutates
+        // them, so two copies must not share. (`vertex` stays null in a fresh
+        // copy; `curr` is a private parse-transient cursor — its shallow copy is
+        // benign since reset() clears it before reuse.)
+        extData.clear();
+        for (const auto& v : p.extData)
+            extData.push_back(v ? std::make_shared<DRW_Variant>(*v) : nullptr);
     }
     // Deep-copy assignment to match the deep-copy constructor; the implicit
     // operator= would shallow-copy the shared_ptr vertlist, so two assigned
@@ -1758,10 +1535,11 @@ public:
                 vertlist.push_back(
                     vertex ? std::make_shared<DRW_Vertex2D>(*vertex) : nullptr);
             vertex.reset();  // transient build pointer — do not alias p's vertlist
-            m_dxfVertexCountSeen = false;
-            // DRW_Entity::operator= aliases shared XDATA; restore ownership
-            // isolation after copying the public entity fields.
-            copyExtDataFrom(p);
+            // Deep-copy base extData (DRW_Entity::operator= aliased the shared
+            // XDATA variants, which parseAttribs mutates).
+            extData.clear();
+            for (const auto& v : p.extData)
+                extData.push_back(v ? std::make_shared<DRW_Variant>(*v) : nullptr);
         }
         return *this;
     }
@@ -1834,33 +1612,6 @@ public:
         m_currentElementIdx = 0;
         m_currentSegFillCount = 0;
     }
-    DRW_MLine(const DRW_MLine& o): DRW_Entity(o),
-        scale(o.scale), justification(o.justification),
-        basePoint(o.basePoint), extPoint(o.extPoint),
-        openClosed(o.openClosed), numLines(o.numLines), numVerts(o.numVerts),
-        styleName(o.styleName), styleHandle(o.styleHandle),
-        vertlist(o.vertlist) {
-        eType = DRW::MLINE;
-        resetDxfParserState();
-    }
-    DRW_MLine& operator=(const DRW_MLine& o) {
-        if (this != &o) {
-            DRW_Entity::operator=(o);
-            scale = o.scale;
-            justification = o.justification;
-            basePoint = o.basePoint;
-            extPoint = o.extPoint;
-            openClosed = o.openClosed;
-            numLines = o.numLines;
-            numVerts = o.numVerts;
-            styleName = o.styleName;
-            styleHandle = o.styleHandle;
-            vertlist = o.vertlist;
-            eType = DRW::MLINE;
-            resetDxfParserState();
-        }
-        return *this;
-    }
     void applyExtrusion() override {}
 protected:
     void resetDwgState();
@@ -1894,16 +1645,6 @@ private:
     std::int32_t m_currentAreaExpected = -1;
     bool m_dxfVertexCountSeen = false;
     bool m_dxfLineCountSeen = false;
-
-    void resetDxfParserState() noexcept {
-        m_currentVertexIdx = -1;
-        m_currentElementIdx = 0;
-        m_currentSegFillCount = 0;
-        m_currentSegExpected = -1;
-        m_currentAreaExpected = -1;
-        m_dxfVertexCountSeen = false;
-        m_dxfLineCountSeen = false;
-    }
 };
 
 //! Class to handle UNDERLAY entity (PDFUNDERLAY/DGNUNDERLAY/DWFUNDERLAY).
@@ -1926,33 +1667,6 @@ public:
         scale = DRW_Coord(1.0, 1.0, 1.0);
         m_currentClipVertexIdx = -1;
         m_currentInverseClipVertexIdx = -1;
-    }
-    DRW_Underlay(const DRW_Underlay& o): DRW_Entity(o),
-        kind(o.kind), position(o.position), scale(o.scale),
-        rotation(o.rotation), extPoint(o.extPoint), flags(o.flags),
-        contrast(o.contrast), fade(o.fade), definitionHandle(o.definitionHandle),
-        clipBoundary(o.clipBoundary), inverseClipBoundary(o.inverseClipBoundary) {
-        eType = DRW::UNDERLAY;
-        resetDxfParserState();
-    }
-    DRW_Underlay& operator=(const DRW_Underlay& o) {
-        if (this != &o) {
-            DRW_Entity::operator=(o);
-            kind = o.kind;
-            position = o.position;
-            scale = o.scale;
-            rotation = o.rotation;
-            extPoint = o.extPoint;
-            flags = o.flags;
-            contrast = o.contrast;
-            fade = o.fade;
-            definitionHandle = o.definitionHandle;
-            clipBoundary = o.clipBoundary;
-            inverseClipBoundary = o.inverseClipBoundary;
-            eType = DRW::UNDERLAY;
-            resetDxfParserState();
-        }
-        return *this;
     }
     void applyExtrusion() override {}
 protected:
@@ -1981,13 +1695,6 @@ private:
     int m_currentInverseClipVertexIdx;
     std::uint32_t m_inverseClipVertexCount = 0;
     bool m_inverseClipCountSeen = false;
-
-    void resetDxfParserState() noexcept {
-        m_currentClipVertexIdx = -1;
-        m_currentInverseClipVertexIdx = -1;
-        m_inverseClipVertexCount = 0;
-        m_inverseClipCountSeen = false;
-    }
 };
 
 //! Class to handle insert entries
@@ -2059,6 +1766,17 @@ public:
 class DRW_Attrib : public DRW_Text {
     SETENTFRIENDS
 public:
+    // DXF-only read provenance: how the record spelled the marker of its
+    // embedded MTEXT. AutoCAD writes group 101; LibreCAD wrote group 100
+    // until that was corrected. Both are read the same way, and the XDATA
+    // that follows the embedded object is the ATTRIB's with either.
+    enum class EmbeddedDxfMarker { None, Canonical101, Legacy100 };
+    EmbeddedDxfMarker embeddedDxfMarker() const { return dxfEmbeddedMarker; }
+    // Whether a record with the old marker carries XDATA on its embedded
+    // MTEXT. The reader puts none there, and the DXF writer writes none from
+    // there: true only for a value that a caller built that way.
+    bool hasAmbiguousLegacyEmbeddedXData() const;
+
     DRW_Attrib() {
         eType = DRW::ATTRIB;
         attribFlags = 0;
@@ -2089,7 +1807,7 @@ public:
     std::uint8_t m_attributeType;    /*!< R2018+ attribute type: 1=single-line, 2=multi-line ATTRIB, 4=multi-line ATTDEF */
     std::uint8_t keepDuplicateRecords = 0; /*!< DXF xrecord duplicate-record policy */
     /* MText-style payload (R2010+).  Non-null iff attVersion > 0 (DWG) or the
-       AcDbMText nested subclass was seen (DXF).  Carries the multi-line text
+       `101 / Embedded Object` marker was seen (DXF).  Carries the multi-line text
        and formatting (paragraph breaks, font runs, etc.) that the single-line
        `text` field can't represent. */
     std::unique_ptr<DRW_MText> mtext;
@@ -2098,6 +1816,7 @@ protected:
     // DXF R2018 places the attribute type in the AcDbAttribute subclass,
     // where code 71 otherwise means TEXT generation flags.
     bool dxfInAttributeSubclass = false;
+    EmbeddedDxfMarker dxfEmbeddedMarker = EmbeddedDxfMarker::None;
 };
 
 //! Class to handle ATTDEF entities (block attribute definition).
@@ -2166,26 +1885,14 @@ protected:
 public:
     double interlin;              /*!< linespacing factor, code 44 */
     std::uint16_t linespacingStyle = 1; /*!< linespacing style, code 73 (1=at least, 2=exact) */
-    /** Defined height, code 46 (R2007+).
-     *
-     * The DXF reader fills this; the DWG reader fills m_r2018RectHeight from
-     * its own slot. They are the same group code, so dxfRW::writeMText and
-     * dxfRW::writeEmbeddedMText emit whichever the source supplied. */
-    double m_definedHeight = 0.0;
+    /*! Code 73 as the DXF writers store it: 2 (exact) or 1 (at least). A file
+     *  may hold 0 or another value no reader defines; a DXF never gets it.
+     *  The DWG encoders write the member as it is. */
+    std::uint16_t writtenLinespacingStyle() const { return linespacingStyle == 2 ? 2 : 1; }
     std::int32_t m_backgroundFlags = 0;
-    double m_backgroundScale = 0.0; /*!< background-fill box scale, code 45 (DWG BitDouble) */
-    int m_backgroundColor = 0;      /*!< background fill colour as ACI, code 63 */
-    /** Background fill colour as a 24-bit true colour, code 421; -1 when absent.
-     *
-     * Separate from the ACI above because the two are separate groups that a
-     * file can carry together -- the reference calls 63 required even when a
-     * true colour is used. They shared one member, so whichever arrived last
-     * overwrote the other and was then read back as the wrong kind of colour.
-     *
-     * -1 rather than 0 for "absent", matching DRW_Entity::color24: 0 is a
-     * legal true colour (black), and a zero sentinel silently drops it. */
-    std::int32_t m_backgroundColorTrue = -1;
-    std::string m_backgroundColorName;  /*!< background fill colour by name, code 431 */
+    double m_backgroundScale = 0.0; /*!< background-fill box scale (DWG BitDouble) */
+    int m_backgroundColor = 0;
+    std::int32_t m_backgroundTrueColor = -1; /*!< background-fill true colour, code 421; -1 = none (DXF only) */
     std::int32_t m_backgroundTransparency = 0;
     bool m_r2018IsNotAnnotative = false;
     bool m_r2018ReallyLocked = false;
@@ -2211,6 +1918,7 @@ public:
     std::uint32_t m_r2018AnnotativeAppHandle = 0;
 private:
     bool hasXAxisVec; /* renamed by djm for better description */
+    bool m_dxfInEmbeddedObject = false; /*!< DXF: past a 101 / Embedded Object marker, whose groups are skipped */
 };
 
 //! Class to handle RTEXT (RText, AutoCAD Express Tools "reactive text").
@@ -2345,33 +2053,6 @@ public:
         basePoint.z =sz;
         bulge = b;
     }
-    DRW_Vertex(const DRW_Vertex& o): DRW_Point(o),
-        stawidth(o.stawidth), endwidth(o.endwidth), bulge(o.bulge),
-        flags(o.flags), tgdir(o.tgdir), vindex1(o.vindex1),
-        vindex2(o.vindex2), vindex3(o.vindex3), vindex4(o.vindex4),
-        identifier(o.identifier), m_dwgSubtype(o.m_dwgSubtype) {
-        clearParserCursor();
-    }
-    DRW_Vertex& operator=(const DRW_Vertex& o) {
-        if (this != &o) {
-            DRW_Point::operator=(o);
-            stawidth = o.stawidth;
-            endwidth = o.endwidth;
-            bulge = o.bulge;
-            flags = o.flags;
-            tgdir = o.tgdir;
-            vindex1 = o.vindex1;
-            vindex2 = o.vindex2;
-            vindex3 = o.vindex3;
-            vindex4 = o.vindex4;
-            identifier = o.identifier;
-            m_dwgSubtype = o.m_dwgSubtype;
-            clearParserCursor();
-        }
-        return *this;
-    }
-    DRW_Vertex(DRW_Vertex&&) noexcept = default;
-    DRW_Vertex& operator=(DRW_Vertex&&) noexcept = default;
     void setDwgSubtype(DwgSubtype subtype) { m_dwgSubtype = subtype; }
     DwgSubtype dwgSubtype() const { return m_dwgSubtype; }
 
@@ -2429,51 +2110,6 @@ public:
         flags = vertexcount = facecount = 0;
         smoothM = smoothN = curvetype = 0;
     }
-    DRW_Polyline(const DRW_Polyline& p): DRW_Point(p) {
-        eType = DRW::POLYLINE;
-        flags = p.flags;
-        defstawidth = p.defstawidth;
-        defendwidth = p.defendwidth;
-        vertexcount = p.vertexcount;
-        facecount = p.facecount;
-        smoothM = p.smoothM;
-        smoothN = p.smoothN;
-        curvetype = p.curvetype;
-        for (const auto& vertex : p.vertlist)
-            vertlist.push_back(
-                vertex ? std::make_shared<DRW_Vertex>(*vertex) : nullptr);
-        hadlesList = p.hadlesList;
-        firstEH = p.firstEH;
-        lastEH = p.lastEH;
-        seqEndH = p.seqEndH;
-        clearParserCursor();
-    }
-    DRW_Polyline& operator=(const DRW_Polyline& p) {
-        if (this != &p) {
-            DRW_Point::operator=(p);
-            eType = DRW::POLYLINE;
-            flags = p.flags;
-            defstawidth = p.defstawidth;
-            defendwidth = p.defendwidth;
-            vertexcount = p.vertexcount;
-            facecount = p.facecount;
-            smoothM = p.smoothM;
-            smoothN = p.smoothN;
-            curvetype = p.curvetype;
-            vertlist.clear();
-            for (const auto& vertex : p.vertlist)
-                vertlist.push_back(
-                    vertex ? std::make_shared<DRW_Vertex>(*vertex) : nullptr);
-            hadlesList = p.hadlesList;
-            firstEH = p.firstEH;
-            lastEH = p.lastEH;
-            seqEndH = p.seqEndH;
-            clearParserCursor();
-        }
-        return *this;
-    }
-    DRW_Polyline(DRW_Polyline&&) noexcept = default;
-    DRW_Polyline& operator=(DRW_Polyline&&) noexcept = default;
     void addVertex (DRW_Vertex v) {
         auto vert = std::make_shared<DRW_Vertex>(v);
         // Replace the copied shared metadata with independent XDATA values.
@@ -2545,64 +2181,6 @@ public:
         tolknot = tolcontrol = tolfit = 0.0000001;
 
     }
-    DRW_Spline(const DRW_Spline& o): DRW_Entity(o),
-        normalVec(o.normalVec), tgStart(o.tgStart), tgEnd(o.tgEnd),
-        flags(o.flags), degree(o.degree), m_scenario(o.m_scenario),
-        m_splineFlags1(o.m_splineFlags1), m_knotParam(o.m_knotParam),
-        nknots(o.nknots), ncontrol(o.ncontrol), nfit(o.nfit),
-        tolknot(o.tolknot), tolcontrol(o.tolcontrol), tolfit(o.tolfit),
-        knotslist(o.knotslist), weightlist(o.weightlist),
-        m_dxfDegreeSeen(false), m_dxfKnotCountSeen(false),
-        m_dxfControlCountSeen(false), m_dxfFitCountSeen(false) {
-        for (const auto& point : o.controllist)
-            controllist.push_back(
-                point ? std::make_shared<DRW_Coord>(*point) : nullptr);
-        for (const auto& point : o.fitlist)
-            fitlist.push_back(
-                point ? std::make_shared<DRW_Coord>(*point) : nullptr);
-        controlpoint.reset();
-        fitpoint.reset();
-        clearParserCursor();
-    }
-    DRW_Spline& operator=(const DRW_Spline& o) {
-        if (this != &o) {
-            DRW_Entity::operator=(o);
-            normalVec = o.normalVec;
-            tgStart = o.tgStart;
-            tgEnd = o.tgEnd;
-            flags = o.flags;
-            degree = o.degree;
-            m_scenario = o.m_scenario;
-            m_splineFlags1 = o.m_splineFlags1;
-            m_knotParam = o.m_knotParam;
-            nknots = o.nknots;
-            ncontrol = o.ncontrol;
-            nfit = o.nfit;
-            tolknot = o.tolknot;
-            tolcontrol = o.tolcontrol;
-            tolfit = o.tolfit;
-            knotslist = o.knotslist;
-            weightlist = o.weightlist;
-            controllist.clear();
-            for (const auto& point : o.controllist)
-                controllist.push_back(
-                    point ? std::make_shared<DRW_Coord>(*point) : nullptr);
-            fitlist.clear();
-            for (const auto& point : o.fitlist)
-                fitlist.push_back(
-                    point ? std::make_shared<DRW_Coord>(*point) : nullptr);
-            controlpoint.reset();
-            fitpoint.reset();
-            m_dxfDegreeSeen = false;
-            m_dxfKnotCountSeen = false;
-            m_dxfControlCountSeen = false;
-            m_dxfFitCountSeen = false;
-            clearParserCursor();
-        }
-        return *this;
-    }
-    DRW_Spline(DRW_Spline&&) noexcept = default;
-    DRW_Spline& operator=(DRW_Spline&&) noexcept = default;
     virtual void applyExtrusion() override {}
 
 protected:
@@ -2622,9 +2200,7 @@ public:
 //    double ex;                /*!< normal vector x coordinate, code 210 */
 //    double ey;                /*!< normal vector y coordinate, code 220 */
 //    double ez;                /*!< normal vector z coordinate, code 230 */
-    // DXF's optional extrusion direction defaults to (0,0,1). DWG parsing
-    // initializes this independently in resetDwgState().
-    DRW_Coord normalVec{0.0, 0.0, 1.0}; /*!< normal vector, code 210, 220, 230 */
+    DRW_Coord normalVec;      /*!< normal vector, code 210, 220, 230 */
     DRW_Coord tgStart;        /*!< start tangent, code 12, 22, 32 */
 //    double tgsx;              /*!< start tangent x coordinate, code 12 */
 //    double tgsy;              /*!< start tangent y coordinate, code 22 */
@@ -2711,10 +2287,6 @@ public:
         type = t;
         numedges = 0;
     }
-    DRW_HatchLoop(const DRW_HatchLoop& rhs);
-    DRW_HatchLoop& operator=(const DRW_HatchLoop& rhs);
-    DRW_HatchLoop(DRW_HatchLoop&&) noexcept = default;
-    DRW_HatchLoop& operator=(DRW_HatchLoop&&) noexcept = default;
 
     void update() {
         numedges = objlist.size();
@@ -2736,8 +2308,7 @@ public:
 *  Class to handle hatch entity
 *  @author Rallaz
 */
-// TODO: broaden semantic and interoperability qualification for every HATCH
-// boundary edge form; typed path storage and coordinate-pair checks are partial.
+//TODO: handle lwpolylines, splines and ellipses
 class DRW_Hatch : public DRW_Point {
     SETENTFRIENDS
 public:
@@ -2752,17 +2323,13 @@ public:
         deflines = doubleflag = 0;
         clearEntities();
     }
-    DRW_Hatch(const DRW_Hatch& rhs);
-    DRW_Hatch& operator=(const DRW_Hatch& rhs);
-    DRW_Hatch(DRW_Hatch&&) noexcept = default;
-    DRW_Hatch& operator=(DRW_Hatch&&) noexcept = default;
 
     /*!
      * One pattern definition line (group 53/43/44/45/46/79/49).
      * Present only for non-solid hatches with explicit pattern data.
      */
     struct PatternLine {
-        double angle   {0.0};   /*!< line angle, code 53 */
+        double angle   {0.0};   /*!< line angle in radians (DXF 53 is degrees) */
         double baseX   {0.0};   /*!< base point x, code 43 */
         double baseY   {0.0};   /*!< base point y, code 44 */
         double offsetX {0.0};   /*!< offset x, code 45 */
@@ -2829,7 +2396,6 @@ protected:
         m_dxfPolylineVertexCountSeen = false;
         m_dxfPatternLineCountExpected = -1;
         m_dxfPatternLineCountSeen = false;
-        m_dxfPatternTypeSeen = false;
         m_dxfPatternDashCountExpected = -1;
         m_dxfPatternDashCountSeen = false;
         m_dxfGradientColorCountExpected = -1;
@@ -2839,17 +2405,10 @@ protected:
         m_dxfSplineFitCountExpected = -1;
         m_dxfSeedPointsExpected = -1;
         m_dxfSeedPointCountSeen = false;
-        m_dxfPendingCoordinateGroup = 0;
     }
 
     bool parseCode(int code, const std::unique_ptr<dxfReader>& reader) override;
     bool validateDxf() const;
-    bool dxfPatternTypeSeen() const { return m_dxfPatternTypeSeen; }
-    bool isValidDxfCoordinateTransition(int code) const {
-        if (m_dxfPendingCoordinateGroup != 0)
-            return code == m_dxfPendingCoordinateGroup + 10;
-        return code < 20 || code > 23;
-    }
     virtual bool parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs=0) override;
     [[nodiscard]] virtual bool encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t bs=0, dwgBufferW *strBuf=nullptr, dwgBufferW *handleBuf=nullptr) override;
     // Shared DWG boundary-loop reader (loop count + per-loop path/edge/polyline
@@ -2870,7 +2429,7 @@ public:
     int hpattern;              /*!< hatch pattern type, code 76 */
     int doubleflag;            /*!< hatch pattern double flag, code 77, double=1, single=0 */
     int loopsnum;              /*!< namber of boundary paths (loops), code 91 */
-    double angle;              /*!< hatch pattern angle, code 52 */
+    double angle;              /*!< hatch pattern angle in radians (DXF 52 is degrees) */
     double scale;              /*!< hatch pattern scale, code 41 */
     int deflines;              /*!< number of pattern definition lines, code 78 */
     double pixelSize {0.0};   /*!< pixel size, code 47 */
@@ -2908,30 +2467,6 @@ private:
         m_dxfSplineKnotCountExpected = -1;
         m_dxfSplineControlCountExpected = -1;
         m_dxfSplineFitCountExpected = -1;
-    }
-
-    void clearParserState() {
-        clearEntities();
-        loop.reset();
-        ispol = false;
-        m_boundaryHandleCount = 0;
-        m_dxfBoundaryHandleCountSeen = false;
-        m_dxfLoopCountExpected = -1;
-        m_dxfLoopCountSeen = false;
-        m_dxfLoopEdgeCountExpected = -1;
-        m_dxfLoopEdgeCountSeen = false;
-        m_dxfPolylineVertexCountExpected = -1;
-        m_dxfPolylineVertexCountSeen = false;
-        m_dxfPatternLineCountExpected = -1;
-        m_dxfPatternLineCountSeen = false;
-        m_dxfPatternTypeSeen = false;
-        m_dxfPatternDashCountExpected = -1;
-        m_dxfPatternDashCountSeen = false;
-        m_dxfGradientColorCountExpected = -1;
-        m_dxfGradientColorCountSeen = false;
-        m_dxfSeedPointsExpected = -1;
-        m_dxfSeedPointCountSeen = false;
-        m_dxfPendingCoordinateGroup = 0;
     }
 
     void addLine() {
@@ -2975,7 +2510,7 @@ private:
     std::shared_ptr<DRW_LWPolyline> pline;
     std::shared_ptr<DRW_Point> pt;
     std::shared_ptr<DRW_Vertex2D> plvert;
-    bool ispol = false;
+    bool ispol;
     /* True after the first code-97 in the current spline edge (= nfit set);
        the second code-97 while spline is active is the per-loop boundary
        handle count, not another nfit.  Reset by clearEntities(). */
@@ -2992,7 +2527,6 @@ private:
     bool m_dxfPolylineVertexCountSeen = false;
     int m_dxfPatternLineCountExpected = -1;
     bool m_dxfPatternLineCountSeen = false;
-    bool m_dxfPatternTypeSeen = false;
     int m_dxfPatternDashCountExpected = -1;
     bool m_dxfPatternDashCountSeen = false;
     int m_dxfGradientColorCountExpected = -1;
@@ -3002,9 +2536,6 @@ private:
     int m_dxfSplineFitCountExpected = -1;
     int m_dxfSeedPointsExpected = -1;
     bool m_dxfSeedPointCountSeen = false;
-    // HATCH point/vector coordinates are adjacent X/Y group-code pairs
-    // (10/20 through 13/23). A dangling X or Y must not inherit a default.
-    int m_dxfPendingCoordinateGroup = 0;
 };
 
 //! Class to handle MPOLYGON (AcDbMPolygon) entity.
@@ -3012,12 +2543,11 @@ private:
 *  AcDbMPolygon is a hatch-derived filled polygon used mainly by AutoCAD Map 3D /
 *  Civil. Its boundary loops, solid flag and pattern share HATCH's representation,
 *  so it stores into a DRW_Hatch and renders through the existing addHatch path.
-*  It also adds an annotated-boundary flag, fill color, x-direction vector and a
-*  degenerate-path count that plain HATCH does not carry. The DWG binary layout
-*  also differs from HATCH: a leading BS style field precedes the gradient
-*  block, and the trailing fields are a fill CMC + x-direction + degenerate-path
-*  count (not HATCH's pixel size + seed points). Both the DXF
-*  (dxfRW::processMPolygon) and DWG
+*  It only adds a trailing fill-color, an x-direction vector and a degenerate-path
+*  count that plain HATCH does not carry. The DWG binary layout also differs from
+*  HATCH: a leading BS style field precedes the gradient block, and the trailing
+*  fields are a fill CMC + x-direction + degenerate-path count (not HATCH's pixel
+*  size + seed points). Both the DXF (dxfRW::processMPolygon) and DWG
 *  (DRW_MPolygon::parseDwg, routed by classesmap recName "MPOLYGON" / className
 *  "AcDbMPolygon") read paths are wired; both deliver via addMPolygon.
 */
@@ -3026,6 +2556,10 @@ class DRW_MPolygon : public DRW_Hatch {
 public:
     DRW_MPolygon() {
         eType = DRW::MPOLYGON;
+        // DRW_Hatch() defaults solid = 1, but DXF code 70 on MPOLYGON is the
+        // version, not the solid flag. An MPOLYGON that omits 71 must read as
+        // a pattern-filled hatch, so start from 0.
+        solid = 0;
     }
 
     static constexpr std::uint16_t kDwgClassNum = 518; /*!< AcDbMPolygon DWG custom class id */
@@ -3035,20 +2569,34 @@ public:
     int fillColorAci {0};      /*!< fill color ACI index, code 63 */
     int fillColorRgb {-1};     /*!< fill color 24-bit RGB, code 421 (-1 = unset) */
     UTF8STRING fillColorName;  /*!< fill color book/name, code 430 */
-    int annotatedBoundary {0}; /*!< MPOLYGON boundary annotation flag, DXF code 73 */
-    double xDirX {0.0};        /*!< MPOLYGON offset-vector X, DXF code 11 */
-    double xDirY {0.0};        /*!< MPOLYGON offset-vector Y, DXF code 21 */
+    double xDirX {0.0};        /*!< boundary x-direction offset vector x, code 11 */
+    double xDirY {0.0};        /*!< boundary x-direction offset vector y, code 21 */
     int degenerateLoops {0};   /*!< count of degenerate boundary paths, code 99 */
+    int mpVersion {1};         /*!< MPOLYGON version, DXF code 70, DWG leading BS */
+    int annotatedBoundary {0}; /*!< after-loop code 73 — read-only, writer rejects
+                                    nondefault to keep lossless semantics */
+
+    /**
+     * Flatten a boundary loop into a bulge polyline suitable for an MPOLYGON
+     * polyline-loop record (DXF path type bit 2). LINE and ARC edges are
+     * converted; ELLIPSE / SPLINE / unknown edges cause polylineLoop to
+     * return false. The output polyline sets its closed flag.
+     */
+    static bool polylineLoop(const DRW_HatchLoop& loop, DRW_LWPolyline& out);
 
 protected:
     bool parseCode(int code, const std::unique_ptr<dxfReader>& reader) override;
-    bool validateDxf() const;
     virtual bool parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs=0) override;
     [[nodiscard]] virtual bool encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t bs=0,
                            dwgBufferW *strBuf=nullptr, dwgBufferW *handleBuf=nullptr) override;
 
 private:
-    bool m_dxfOffsetVectorPending {false};
+    /// Clear every MPOLYGON-only carrier before reusing the entity. The base
+    /// DRW_Hatch::resetDwgState clears HATCH's own fields but leaves these
+    /// MPOLYGON additions untouched.
+    void resetMPolygonState();
+
+    bool m_loopsDone {false};  /*!< code 76 or last 91 count flips this */
 };
 
 //! Class to handle image entity
@@ -3066,40 +2614,6 @@ public:
         eType = DRW::IMAGE;
         fade = clip = 0;
         brightness = contrast = 50;
-    }
-    DRW_Image(const DRW_Image& o): DRW_Line(o),
-        m_classVersion(o.m_classVersion), ref(o.ref),
-        m_imageDefReactorHandle(o.m_imageDefReactorHandle),
-        m_displayProps(o.m_displayProps), vVector(o.vVector),
-        sizeu(o.sizeu), sizev(o.sizev), dz(o.dz), clip(o.clip),
-        brightness(o.brightness), contrast(o.contrast), fade(o.fade),
-        m_clipBoundaryType(o.m_clipBoundaryType), clipPath(o.clipPath),
-        clipMode(o.clipMode) {
-        eType = o.eType;
-        resetDxfParserState();
-    }
-    DRW_Image& operator=(const DRW_Image& o) {
-        if (this != &o) {
-            DRW_Line::operator=(o);
-            m_classVersion = o.m_classVersion;
-            ref = o.ref;
-            m_imageDefReactorHandle = o.m_imageDefReactorHandle;
-            m_displayProps = o.m_displayProps;
-            vVector = o.vVector;
-            sizeu = o.sizeu;
-            sizev = o.sizev;
-            dz = o.dz;
-            clip = o.clip;
-            brightness = o.brightness;
-            contrast = o.contrast;
-            fade = o.fade;
-            m_clipBoundaryType = o.m_clipBoundaryType;
-            clipPath = o.clipPath;
-            clipMode = o.clipMode;
-            eType = o.eType;
-            resetDxfParserState();
-        }
-        return *this;
     }
 
 protected:
@@ -3150,12 +2664,6 @@ public:
 protected:
     std::int32_t m_declaredClipVertexCount {-1};
     bool m_clipPathHasOpenVertex {false};
-
-private:
-    void resetDxfParserState() noexcept {
-        m_declaredClipVertexCount = -1;
-        m_clipPathHasOpenVertex = false;
-    }
 
 };
 
@@ -3208,24 +2716,6 @@ public:
                      0.0, 0.0, 1.0, 0.0,
                      0.0, 0.0, 0.0, 1.0};
     }
-    DRW_NavisworksModel(const DRW_NavisworksModel& o): DRW_Entity(o),
-        flags(o.flags), definitionHandle(o.definitionHandle),
-        transform(o.transform), unitFactor(o.unitFactor) {
-        eType = DRW::NAVISWORKSMODEL;
-        resetDxfParserState();
-    }
-    DRW_NavisworksModel& operator=(const DRW_NavisworksModel& o) {
-        if (this != &o) {
-            DRW_Entity::operator=(o);
-            flags = o.flags;
-            definitionHandle = o.definitionHandle;
-            transform = o.transform;
-            unitFactor = o.unitFactor;
-            eType = DRW::NAVISWORKSMODEL;
-            resetDxfParserState();
-        }
-        return *this;
-    }
 
     void applyExtrusion() override {}
 
@@ -3246,14 +2736,6 @@ public:
     bool finalizeDxf();
 
 private:
-    void resetDxfParserState() noexcept {
-        m_dxfTransformCount = 0;
-        m_dxfInBody = false;
-        m_dxfSawFlags = false;
-        m_dxfSawDefinition = false;
-        m_dxfSawUnitFactor = false;
-    }
-
     std::size_t m_dxfTransformCount = 0;
     bool m_dxfInBody = false;
     bool m_dxfSawFlags = false;
@@ -3287,50 +2769,6 @@ public:
     static constexpr std::size_t kMaxItems = 512;
 
     DRW_PointCloud() { eType = DRW::POINTCLOUD; }
-    DRW_PointCloud(const DRW_PointCloud& o): DRW_Entity(o),
-        classVersion(o.classVersion), origin(o.origin),
-        savedFilename(o.savedFilename), sourceFileCount(o.sourceFileCount),
-        sourceFiles(o.sourceFiles), extentsMin(o.extentsMin),
-        extentsMax(o.extentsMax), pointCount(o.pointCount),
-        ucsName(o.ucsName), ucsOrigin(o.ucsOrigin),
-        ucsXDirection(o.ucsXDirection), ucsYDirection(o.ucsYDirection),
-        ucsZDirection(o.ucsZDirection),
-        definitionHandle(o.definitionHandle), reactorHandle(o.reactorHandle),
-        showIntensity(o.showIntensity), intensityScheme(o.intensityScheme),
-        intensityStyle(o.intensityStyle), showClipping(o.showClipping),
-        clippingCount(o.clippingCount), clippings(o.clippings) {
-        eType = DRW::POINTCLOUD;
-        resetDxfParserState();
-    }
-    DRW_PointCloud& operator=(const DRW_PointCloud& o) {
-        if (this != &o) {
-            DRW_Entity::operator=(o);
-            classVersion = o.classVersion;
-            origin = o.origin;
-            savedFilename = o.savedFilename;
-            sourceFileCount = o.sourceFileCount;
-            sourceFiles = o.sourceFiles;
-            extentsMin = o.extentsMin;
-            extentsMax = o.extentsMax;
-            pointCount = o.pointCount;
-            ucsName = o.ucsName;
-            ucsOrigin = o.ucsOrigin;
-            ucsXDirection = o.ucsXDirection;
-            ucsYDirection = o.ucsYDirection;
-            ucsZDirection = o.ucsZDirection;
-            definitionHandle = o.definitionHandle;
-            reactorHandle = o.reactorHandle;
-            showIntensity = o.showIntensity;
-            intensityScheme = o.intensityScheme;
-            intensityStyle = o.intensityStyle;
-            showClipping = o.showClipping;
-            clippingCount = o.clippingCount;
-            clippings = o.clippings;
-            eType = DRW::POINTCLOUD;
-            resetDxfParserState();
-        }
-        return *this;
-    }
     void applyExtrusion() override {}
 
 protected:
@@ -3365,13 +2803,6 @@ public:
     std::vector<DRW_PointCloudClipping> clippings;
 
 private:
-    void resetDxfParserState() noexcept {
-        m_dxfInBody = false;
-        m_dxfSawClassVersion = false;
-        m_dxfSawSourceCount = false;
-        m_dxfSawPointCount = false;
-    }
-
     bool m_dxfInBody = false;
     bool m_dxfSawClassVersion = false;
     bool m_dxfSawSourceCount = false;
@@ -3396,67 +2827,6 @@ public:
     static constexpr std::size_t kMaxItems = 512;
 
     DRW_PointCloudEx() { eType = DRW::POINTCLOUDEX; }
-    DRW_PointCloudEx(const DRW_PointCloudEx& o): DRW_Entity(o),
-        classVersion(o.classVersion), extentsMin(o.extentsMin),
-        extentsMax(o.extentsMax), ucsOrigin(o.ucsOrigin),
-        ucsXDirection(o.ucsXDirection), ucsYDirection(o.ucsYDirection),
-        ucsZDirection(o.ucsZDirection), isLocked(o.isLocked),
-        definitionHandle(o.definitionHandle), reactorHandle(o.reactorHandle),
-        name(o.name), showIntensity(o.showIntensity),
-        showCropping(o.showCropping), croppingCount(o.croppingCount),
-        unknownInt0(o.unknownInt0), unknownInt1(o.unknownInt1),
-        stylizationType(o.stylizationType),
-        intensityColorScheme(o.intensityColorScheme),
-        currentColorScheme(o.currentColorScheme),
-        classificationColorScheme(o.classificationColorScheme),
-        elevationMin(o.elevationMin), elevationMax(o.elevationMax),
-        intensityMin(o.intensityMin), intensityMax(o.intensityMax),
-        intensityOutOfRangeBehavior(o.intensityOutOfRangeBehavior),
-        elevationOutOfRangeBehavior(o.elevationOutOfRangeBehavior),
-        elevationApplyToFixedRange(o.elevationApplyToFixedRange),
-        intensityAsGradient(o.intensityAsGradient),
-        elevationAsGradient(o.elevationAsGradient), croppings(o.croppings) {
-        eType = DRW::POINTCLOUDEX;
-        resetDxfParserState();
-    }
-    DRW_PointCloudEx& operator=(const DRW_PointCloudEx& o) {
-        if (this != &o) {
-            DRW_Entity::operator=(o);
-            classVersion = o.classVersion;
-            extentsMin = o.extentsMin;
-            extentsMax = o.extentsMax;
-            ucsOrigin = o.ucsOrigin;
-            ucsXDirection = o.ucsXDirection;
-            ucsYDirection = o.ucsYDirection;
-            ucsZDirection = o.ucsZDirection;
-            isLocked = o.isLocked;
-            definitionHandle = o.definitionHandle;
-            reactorHandle = o.reactorHandle;
-            name = o.name;
-            showIntensity = o.showIntensity;
-            showCropping = o.showCropping;
-            croppingCount = o.croppingCount;
-            unknownInt0 = o.unknownInt0;
-            unknownInt1 = o.unknownInt1;
-            stylizationType = o.stylizationType;
-            intensityColorScheme = o.intensityColorScheme;
-            currentColorScheme = o.currentColorScheme;
-            classificationColorScheme = o.classificationColorScheme;
-            elevationMin = o.elevationMin;
-            elevationMax = o.elevationMax;
-            intensityMin = o.intensityMin;
-            intensityMax = o.intensityMax;
-            intensityOutOfRangeBehavior = o.intensityOutOfRangeBehavior;
-            elevationOutOfRangeBehavior = o.elevationOutOfRangeBehavior;
-            elevationApplyToFixedRange = o.elevationApplyToFixedRange;
-            intensityAsGradient = o.intensityAsGradient;
-            elevationAsGradient = o.elevationAsGradient;
-            croppings = o.croppings;
-            eType = DRW::POINTCLOUDEX;
-            resetDxfParserState();
-        }
-        return *this;
-    }
     void applyExtrusion() override {}
 
 protected:
@@ -3500,25 +2870,6 @@ public:
     std::vector<DRW_PointCloudExCropping> croppings;
 
 private:
-    void resetDxfParserState() noexcept {
-        m_dxfCurrentCropping = DRW_PointCloudExCropping{};
-        m_dxfTextCount = 0;
-        m_dxfSeen70 = 0;
-        m_dxfSeen71 = 0;
-        m_dxfSeen90 = 0;
-        m_dxfSeen91 = 0;
-        m_dxfSeen93 = 0;
-        m_dxfSeen290 = 0;
-        m_dxfSeen40 = 0;
-        m_dxfDirectionComponent = 0;
-        m_dxfCropPlaneComponent = 0;
-        m_dxfSawCroppingCount = false;
-        m_dxfInBody = false;
-        m_dxfHasCropping = false;
-        m_dxfCropPointOpen = false;
-        m_dxfCropPoint = DRW_Coord{};
-    }
-
     bool finishDxfCropping();
     DRW_PointCloudExCropping m_dxfCurrentCropping;
     std::size_t m_dxfTextCount = 0;
@@ -3564,8 +2915,6 @@ public:
     bool acisEmpty = false;
     int acisVersion = 0;
     std::vector<std::uint8_t> rawAcisData;
-    //! DXF group order/type for rawAcisData; does not classify DWG body bytes.
-    std::vector<DRW_ModelerPayloadChunk> dxfPayloadChunks;
     //! Full bounded DWG body captured by parseDwg(), distinct from DXF ACIS data.
     bool hasRawDwgBody = false;
     std::uint32_t rawDwgBodyBitSize = 0;
@@ -3612,53 +2961,6 @@ public:
         sweepEntityTransform = extrudedTransform;
         pathEntityTransform = extrudedTransform;
     }
-    DRW_ExtrudedSurface(const DRW_ExtrudedSurface& o): DRW_Surface(o),
-        classId(o.classId), dxfBinaryData(o.dxfBinaryData),
-        sweepVector(o.sweepVector),
-        extrudedTransform(o.extrudedTransform),
-        sweepEntityTransform(o.sweepEntityTransform),
-        pathEntityTransform(o.pathEntityTransform), draftAngle(o.draftAngle),
-        draftStartDistance(o.draftStartDistance),
-        draftEndDistance(o.draftEndDistance), twistAngle(o.twistAngle),
-        scaleFactor(o.scaleFactor), alignAngle(o.alignAngle), solid(o.solid),
-        sweepAlignmentFlags(o.sweepAlignmentFlags), pathFlags(o.pathFlags),
-        alignStart(o.alignStart), bank(o.bank),
-        basePointSet(o.basePointSet),
-        sweepEntityTransformComputed(o.sweepEntityTransformComputed),
-        pathEntityTransformComputed(o.pathEntityTransformComputed),
-        referenceVector(o.referenceVector) {
-        eType = DRW::EXTRUDEDSURFACE;
-        resetDxfParserState();
-    }
-    DRW_ExtrudedSurface& operator=(const DRW_ExtrudedSurface& o) {
-        if (this != &o) {
-            DRW_Surface::operator=(o);
-            classId = o.classId;
-            dxfBinaryData = o.dxfBinaryData;
-            sweepVector = o.sweepVector;
-            extrudedTransform = o.extrudedTransform;
-            sweepEntityTransform = o.sweepEntityTransform;
-            pathEntityTransform = o.pathEntityTransform;
-            draftAngle = o.draftAngle;
-            draftStartDistance = o.draftStartDistance;
-            draftEndDistance = o.draftEndDistance;
-            twistAngle = o.twistAngle;
-            scaleFactor = o.scaleFactor;
-            alignAngle = o.alignAngle;
-            solid = o.solid;
-            sweepAlignmentFlags = o.sweepAlignmentFlags;
-            pathFlags = o.pathFlags;
-            alignStart = o.alignStart;
-            bank = o.bank;
-            basePointSet = o.basePointSet;
-            sweepEntityTransformComputed = o.sweepEntityTransformComputed;
-            pathEntityTransformComputed = o.pathEntityTransformComputed;
-            referenceVector = o.referenceVector;
-            eType = DRW::EXTRUDEDSURFACE;
-            resetDxfParserState();
-        }
-        return *this;
-    }
 
 protected:
     bool parseCode(int code, const std::unique_ptr<dxfReader>& reader) override;
@@ -3666,7 +2968,6 @@ protected:
 
 public:
     std::uint32_t classId = 0;
-    std::vector<std::uint8_t> dxfBinaryData;
     DRW_Coord sweepVector;
     std::array<double, kTransformSize> extrudedTransform{};
     std::array<double, kTransformSize> sweepEntityTransform{};
@@ -3688,22 +2989,11 @@ public:
     DRW_Coord referenceVector;
 
 private:
-    void resetDxfParserState() noexcept {
-        m_dxfExtrudedTransformCount = 0;
-        m_dxfSweepTransformCount = 0;
-        m_dxfPathTransformCount = 0;
-        m_dxfClassIdSeen = false;
-        m_dxfDataSizeSeen = false;
-        m_dxfDeclaredDataSize = 0;
-        m_dxfInSubtype = false;
-    }
-
     std::size_t m_dxfExtrudedTransformCount = 0;
     std::size_t m_dxfSweepTransformCount = 0;
     std::size_t m_dxfPathTransformCount = 0;
     bool m_dxfClassIdSeen = false;
     bool m_dxfDataSizeSeen = false;
-    std::uint32_t m_dxfDeclaredDataSize = 0;
     bool m_dxfInSubtype = false;
 };
 
@@ -3720,48 +3010,13 @@ public:
                      0.0, 0.0, 1.0, 0.0,
                      0.0, 0.0, 0.0, 1.0};
     }
-    DRW_RevolvedSurface(const DRW_RevolvedSurface& o): DRW_Surface(o),
-        classId(o.classId), id(o.id), dxfBinaryData(o.dxfBinaryData),
-        axisPoint(o.axisPoint),
-        axisVector(o.axisVector), revolveAngle(o.revolveAngle),
-        startAngle(o.startAngle), transform(o.transform),
-        draftAngle(o.draftAngle), draftStartDistance(o.draftStartDistance),
-        draftEndDistance(o.draftEndDistance), twistAngle(o.twistAngle),
-        solid(o.solid), closeToAxis(o.closeToAxis) {
-        eType = DRW::REVOLVEDSURFACE;
-        resetDxfParserState();
-    }
-    DRW_RevolvedSurface& operator=(const DRW_RevolvedSurface& o) {
-        if (this != &o) {
-            DRW_Surface::operator=(o);
-            classId = o.classId;
-            id = o.id;
-            dxfBinaryData = o.dxfBinaryData;
-            axisPoint = o.axisPoint;
-            axisVector = o.axisVector;
-            revolveAngle = o.revolveAngle;
-            startAngle = o.startAngle;
-            transform = o.transform;
-            draftAngle = o.draftAngle;
-            draftStartDistance = o.draftStartDistance;
-            draftEndDistance = o.draftEndDistance;
-            twistAngle = o.twistAngle;
-            solid = o.solid;
-            closeToAxis = o.closeToAxis;
-            eType = DRW::REVOLVEDSURFACE;
-            resetDxfParserState();
-        }
-        return *this;
-    }
 
 protected:
     bool parseCode(int code, const std::unique_ptr<dxfReader>& reader) override;
-    bool finalizeDxf() const override;
 
 public:
     std::uint32_t classId = 0;
     std::uint32_t id = 0;
-    std::vector<std::uint8_t> dxfBinaryData;
     DRW_Coord axisPoint;
     DRW_Coord axisVector;
     double revolveAngle = 0.0;
@@ -3775,19 +3030,8 @@ public:
     bool closeToAxis = false;
 
 private:
-    void resetDxfParserState() noexcept {
-        m_dxfTransformCount = 0;
-        m_dxfIdSeen = false;
-        m_dxfDataSizeSeen = false;
-        m_dxfDeclaredDataSize = 0;
-        m_dxfInSubtype = false;
-    }
-
     std::size_t m_dxfTransformCount = 0;
-    bool m_dxfIdSeen = false;
-    bool m_dxfDataSizeSeen = false;
-    std::uint32_t m_dxfDeclaredDataSize = 0;
-    bool m_dxfInSubtype = false;
+    bool m_dxfClassIdSeen = false;
 };
 
 class DRW_SweptSurface : public DRW_Surface {
@@ -3806,57 +3050,6 @@ public:
         pathEntityTransform = sweepEntityTransform;
         sweepEntityTransformed = sweepEntityTransform;
         pathEntityTransformed = sweepEntityTransform;
-    }
-    DRW_SweptSurface(const DRW_SweptSurface& o): DRW_Surface(o),
-        classVersion(o.classVersion), sweepEntityId(o.sweepEntityId),
-        sweepData(o.sweepData), pathEntityId(o.pathEntityId),
-        pathData(o.pathData), sweepEntityTransform(o.sweepEntityTransform),
-        pathEntityTransform(o.pathEntityTransform),
-        draftAngle(o.draftAngle), draftStartDistance(o.draftStartDistance),
-        draftEndDistance(o.draftEndDistance), twistAngle(o.twistAngle),
-        scaleFactor(o.scaleFactor), alignAngle(o.alignAngle),
-        sweepEntityTransformed(o.sweepEntityTransformed),
-        pathEntityTransformed(o.pathEntityTransformed), solid(o.solid),
-        sweepAlignmentFlags(o.sweepAlignmentFlags), pathFlags(o.pathFlags),
-        alignStart(o.alignStart), bank(o.bank),
-        basePointSet(o.basePointSet),
-        sweepEntityTransformComputed(o.sweepEntityTransformComputed),
-        pathEntityTransformComputed(o.pathEntityTransformComputed),
-        referenceVector(o.referenceVector) {
-        eType = DRW::SWEPTSURFACE;
-        resetDxfParserState();
-    }
-    DRW_SweptSurface& operator=(const DRW_SweptSurface& o) {
-        if (this != &o) {
-            DRW_Surface::operator=(o);
-            classVersion = o.classVersion;
-            sweepEntityId = o.sweepEntityId;
-            sweepData = o.sweepData;
-            pathEntityId = o.pathEntityId;
-            pathData = o.pathData;
-            sweepEntityTransform = o.sweepEntityTransform;
-            pathEntityTransform = o.pathEntityTransform;
-            draftAngle = o.draftAngle;
-            draftStartDistance = o.draftStartDistance;
-            draftEndDistance = o.draftEndDistance;
-            twistAngle = o.twistAngle;
-            scaleFactor = o.scaleFactor;
-            alignAngle = o.alignAngle;
-            sweepEntityTransformed = o.sweepEntityTransformed;
-            pathEntityTransformed = o.pathEntityTransformed;
-            solid = o.solid;
-            sweepAlignmentFlags = o.sweepAlignmentFlags;
-            pathFlags = o.pathFlags;
-            alignStart = o.alignStart;
-            bank = o.bank;
-            basePointSet = o.basePointSet;
-            sweepEntityTransformComputed = o.sweepEntityTransformComputed;
-            pathEntityTransformComputed = o.pathEntityTransformComputed;
-            referenceVector = o.referenceVector;
-            eType = DRW::SWEPTSURFACE;
-            resetDxfParserState();
-        }
-        return *this;
     }
 
 protected:
@@ -3890,31 +3083,13 @@ public:
     DRW_Coord referenceVector;
 
 private:
-    void resetDxfParserState() noexcept {
-        m_dxfSweepTransformCount = 0;
-        m_dxfPathTransformCount = 0;
-        m_dxfSweepEntityTransformedCount = 0;
-        m_dxfPathEntityTransformedCount = 0;
-        m_dxfSweepEntityIdSeen = false;
-        m_dxfPathEntityIdSeen = false;
-        m_dxfSweepDataSizeSeen = false;
-        m_dxfPathDataSizeSeen = false;
-        m_dxfSweepDataSize = 0;
-        m_dxfPathDataSize = 0;
-        m_dxfTypedFieldSeen = false;
-        m_dxfInSubtype = false;
-    }
-
     std::size_t m_dxfSweepTransformCount = 0;
     std::size_t m_dxfPathTransformCount = 0;
     std::size_t m_dxfSweepEntityTransformedCount = 0;
     std::size_t m_dxfPathEntityTransformedCount = 0;
     bool m_dxfSweepEntityIdSeen = false;
     bool m_dxfPathEntityIdSeen = false;
-    bool m_dxfSweepDataSizeSeen = false;
-    bool m_dxfPathDataSizeSeen = false;
-    std::uint32_t m_dxfSweepDataSize = 0;
-    std::uint32_t m_dxfPathDataSize = 0;
+    int m_dxfDataSizeCount = 0;
     bool m_dxfTypedFieldSeen = false;
     bool m_dxfInSubtype = false;
 };
@@ -3933,48 +3108,6 @@ public:
                                0.0, 1.0, 0.0, 0.0,
                                0.0, 0.0, 1.0, 0.0,
                                0.0, 0.0, 0.0, 1.0};
-    }
-    DRW_LoftedSurface(const DRW_LoftedSurface& o): DRW_Surface(o),
-        loftEntityTransform(o.loftEntityTransform),
-        planeNormalLoftingType(o.planeNormalLoftingType),
-        startDraftAngle(o.startDraftAngle), endDraftAngle(o.endDraftAngle),
-        startDraftMagnitude(o.startDraftMagnitude),
-        endDraftMagnitude(o.endDraftMagnitude),
-        arcLengthParameterization(o.arcLengthParameterization),
-        noTwist(o.noTwist), alignDirection(o.alignDirection),
-        simpleSurfaces(o.simpleSurfaces), closedSurfaces(o.closedSurfaces),
-        solid(o.solid), ruledSurface(o.ruledSurface),
-        virtualGuide(o.virtualGuide), numCrossSections(o.numCrossSections),
-        numGuideCurves(o.numGuideCurves), dxfReferenceData(o.dxfReferenceData),
-        pathCurveHandle(o.pathCurveHandle) {
-        eType = DRW::LOFTEDSURFACE;
-        resetDxfParserState();
-    }
-    DRW_LoftedSurface& operator=(const DRW_LoftedSurface& o) {
-        if (this != &o) {
-            DRW_Surface::operator=(o);
-            loftEntityTransform = o.loftEntityTransform;
-            planeNormalLoftingType = o.planeNormalLoftingType;
-            startDraftAngle = o.startDraftAngle;
-            endDraftAngle = o.endDraftAngle;
-            startDraftMagnitude = o.startDraftMagnitude;
-            endDraftMagnitude = o.endDraftMagnitude;
-            arcLengthParameterization = o.arcLengthParameterization;
-            noTwist = o.noTwist;
-            alignDirection = o.alignDirection;
-            simpleSurfaces = o.simpleSurfaces;
-            closedSurfaces = o.closedSurfaces;
-            solid = o.solid;
-            ruledSurface = o.ruledSurface;
-            virtualGuide = o.virtualGuide;
-            numCrossSections = o.numCrossSections;
-            numGuideCurves = o.numGuideCurves;
-            dxfReferenceData = o.dxfReferenceData;
-            pathCurveHandle = o.pathCurveHandle;
-            eType = DRW::LOFTEDSURFACE;
-            resetDxfParserState();
-        }
-        return *this;
     }
 
 protected:
@@ -4002,14 +3135,6 @@ public:
     std::uint32_t pathCurveHandle = 0;
 
 private:
-    void resetDxfParserState() noexcept {
-        m_dxfTransformCount = 0;
-        m_dxfReferenceTokenCount = 0;
-        m_dxfReferenceDataSize = 0;
-        m_dxfTypedFieldSeen = false;
-        m_dxfInSubtype = false;
-    }
-
     std::size_t m_dxfTransformCount = 0;
     std::size_t m_dxfReferenceTokenCount = 0;
     std::size_t m_dxfReferenceDataSize = 0;
@@ -4021,26 +3146,6 @@ class DRW_NurbsSurface : public DRW_Surface {
     SETENTFRIENDS
 public:
     DRW_NurbsSurface() { eType = DRW::NURBSURFACE; }
-    DRW_NurbsSurface(const DRW_NurbsSurface& o): DRW_Surface(o),
-        short170(o.short170), cvHullDisplay(o.cvHullDisplay),
-        uvec1(o.uvec1), vvec1(o.vvec1), uvec2(o.uvec2), vvec2(o.vvec2) {
-        eType = DRW::NURBSURFACE;
-        resetDxfParserState();
-    }
-    DRW_NurbsSurface& operator=(const DRW_NurbsSurface& o) {
-        if (this != &o) {
-            DRW_Surface::operator=(o);
-            short170 = o.short170;
-            cvHullDisplay = o.cvHullDisplay;
-            uvec1 = o.uvec1;
-            vvec1 = o.vvec1;
-            uvec2 = o.uvec2;
-            vvec2 = o.vvec2;
-            eType = DRW::NURBSURFACE;
-            resetDxfParserState();
-        }
-        return *this;
-    }
 
 protected:
     bool parseCode(int code, const std::unique_ptr<dxfReader>& reader) override;
@@ -4056,12 +3161,6 @@ public:
     DRW_Coord vvec2;
 
 private:
-    void resetDxfParserState() noexcept {
-        m_dxfCoordinateMask.fill(0);
-        m_dxfTypedFieldSeen = false;
-        m_dxfInSubtype = false;
-    }
-
     std::array<std::uint8_t, 4> m_dxfCoordinateMask{};
     bool m_dxfTypedFieldSeen = false;
     bool m_dxfInSubtype = false;
@@ -4126,9 +3225,7 @@ public:
         altZero = d.altZero;
         altTolZero = d.altTolZero;
         textMove = d.textMove;
-        copyExtDataFrom(d);
     }
-    DRW_Dimension& operator=(const DRW_Dimension&) = default;
     virtual ~DRW_Dimension() = default;
 
     void applyExtrusion() override {}
@@ -4335,10 +3432,6 @@ class DRW_DimLargeRadial : public DRW_DimRadial {
 public:
     DRW_DimLargeRadial() { eType = DRW::DIMRADIAL; }
     DRW_DimLargeRadial(const DRW_Dimension& d) : DRW_DimRadial(d) { eType = DRW::DIMRADIAL; }
-    DRW_DimLargeRadial(const DRW_DimLargeRadial&);
-    DRW_DimLargeRadial& operator=(const DRW_DimLargeRadial&);
-    DRW_DimLargeRadial(DRW_DimLargeRadial&&) noexcept;
-    DRW_DimLargeRadial& operator=(DRW_DimLargeRadial&&) noexcept;
 
     static constexpr std::uint16_t kDwgClassNum = 519; /*!< AcDbRadialDimensionLarge DWG custom class id */
 
@@ -4453,10 +3546,6 @@ public:
     static constexpr std::uint16_t kDwgClassNum = 500; /*!< DWG class number — must match writeDwgClasses */
     DRW_DimArc() { eType = DRW::DIMARC; }
     DRW_DimArc(const DRW_Dimension& d) : DRW_Dimension(d) { eType = DRW::DIMARC; }
-    DRW_DimArc(const DRW_DimArc&);
-    DRW_DimArc& operator=(const DRW_DimArc&);
-    DRW_DimArc(DRW_DimArc&&) noexcept;
-    DRW_DimArc& operator=(DRW_DimArc&&) noexcept;
 
     DRW_Coord getArcDefPoint() const { return getDefPoint(); }   /*!< Arc dim-line arc point, code 10 */
     void setArcDefPoint(DRW_Coord p) { setDefPoint(p); }
@@ -4523,10 +3612,6 @@ public:
     DRW_Leader() {
         eType = DRW::LEADER;
     }
-    DRW_Leader(const DRW_Leader&);
-    DRW_Leader& operator=(const DRW_Leader&);
-    DRW_Leader(DRW_Leader&&) noexcept;
-    DRW_Leader& operator=(DRW_Leader&&) noexcept;
 
     virtual void applyExtrusion() override {}
 
@@ -4682,10 +3767,6 @@ public:
     DRW_MLeader() {
         eType = DRW::MLEADER;
     }
-    DRW_MLeader(const DRW_MLeader&);
-    DRW_MLeader& operator=(const DRW_MLeader&);
-    DRW_MLeader(DRW_MLeader&&) noexcept;
-    DRW_MLeader& operator=(DRW_MLeader&&) noexcept;
 
     virtual void applyExtrusion() override {}
 
@@ -4697,7 +3778,6 @@ protected:
        Returns true when the code belongs to the context block (consumed);
        false when at entity level so parseCode falls through to its own switch. */
     bool parseDxfContextCode(int code, const std::unique_ptr<dxfReader>& reader);
-    [[nodiscard]] bool validateDxf() const;
     virtual bool parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs=0) override;
     [[nodiscard]] virtual bool encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t bs=0,
                            dwgBufferW *strBuf=nullptr, dwgBufferW *handleBuf=nullptr) override;
@@ -4778,11 +3858,6 @@ private:
        0 = entity level, 1 = inside CONTEXT_DATA{}, 2 = inside LEADER{},
        3 = inside LEADER_LINE{}.  Not serialized; reset per fresh entity. */
     int m_dxfCtxState = 0;
-    // CONTEXT_DATA code 47 is a repeated 16-value block transformation
-    // matrix. Keep the insertion cursor transient so a reused entity cannot
-    // append a second matrix onto the first document's state.
-    std::size_t m_dxfBlockTransformIndex = 0;
-    bool m_dxfMLeaderSubclassSeen = false;
 };
 
 //! Class to handle viewport entity

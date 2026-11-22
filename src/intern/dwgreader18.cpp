@@ -627,11 +627,15 @@ bool dwgReader18::readMetaData() {
     DRW_DBG("\napp maintenance version= "); DRW_DBGH(appMaintenanceVersion);
     std::uint16_t cp = fileBuf->getRawShort16();
     DRW_DBG("\ncodepage= "); DRW_DBG(cp);
-    // R2007+ (AC1021+) store ordinary text as UTF-16LE; the shared helper
-    // configures only the secondary byte codec for those versions. Applying
-    // the file codepage to the primary decoder would corrupt Unicode names.
-    if (!recordSourceCodePage(cp, true, version <= DRW::AC1018))
-        return false;
+    // R2007+ (AC1021+) store ordinary text as UTF-16LE; applying the file
+    // codepage to the primary decoder would corrupt Unicode names. ENC names
+    // remain byte-oriented, however, so initialize their secondary codec for
+    // every version handled by this reader.
+    if (const char* cpName = dwgCodePageName(cp)) {
+        decoder.setByteCodePage(cpName);
+        if (version <= DRW::AC1018)
+            decoder.setCodePage(cpName, false);
+    }
     DRW_DBG("\n3 0x00 bytes(seems 0x00, appDwgV & appMaintV) = "); DRW_DBGH(fileBuf->getRawChar8()); DRW_DBG(", ");
     DRW_DBGH(fileBuf->getRawChar8()); DRW_DBG(", "); DRW_DBGH(fileBuf->getRawChar8());
     securityFlags = fileBuf->getRawLong32();
@@ -1398,12 +1402,7 @@ bool dwgReader18::readDwgClasses(){
             recordFailure(DwgIntegrityCheckKind::PageGeometry, si.Id);
             return false;
         }
-        // `stringBufferSize` bounds the string-only view; it is not the CRC
-        // position.  In the extended footer it lands immediately before the
-        // high size word, which made that word (0x0010 for the local AC1024
-        // max-class case) look like the stored CRC.  ODA 10.2 places the CRC
-        // after the complete class-data area, including both size words and
-        // the end bit.  The RL-derived `crcPosition` above is that byte.
+        crcPosition = stringBufferSize;
         strBuff = dwgBuffer(objData.get(), stringBufferSize, &decoder);
         strBuf = &strBuff;
         DRW_DBG("\nclass string start bit: ");
@@ -1732,14 +1731,18 @@ bool dwgReader18::captureRawDwgDataSections() {
             }
             typed.m_name = section.m_name;
             typed.m_version = version;
-            // A structural DataStorage failure invalidates the section's
-            // owner links. Do not publish a partial index and then continue
-            // to modeler callbacks that would expose dangling presence bits.
-            if (typed.parseFailed || !typed.structurallyValid
-                || !typed.replayAllowed) {
-                return false;
+            // A structural DataStorage failure means this section's own
+            // index is unusable, but that is this one section's problem,
+            // not the whole file's: nothing downstream requires a non-empty
+            // m_dataStorageSections (linkDataStorage already treats "no
+            // candidate section" as an ordinary, counted miss), and the
+            // section's raw bytes still round-trip via stagedRawSections
+            // below. Abandon only the typed index instead of failing the
+            // entire table-read phase over one malformed helper section.
+            if (!typed.parseFailed && typed.structurallyValid
+                && typed.replayAllowed) {
+                stagedDataStorageSections.push_back(std::move(typed));
             }
-            stagedDataStorageSections.push_back(std::move(typed));
         }
 
         populateVbaProjectSectionView(section);

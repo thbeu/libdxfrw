@@ -28,17 +28,11 @@
 #include "drw_classes.h"
 #include "drw_header.h"
 #include "drw_interface.h"
+#include "handle_allocator.h"
 
 
 class dxfReader;
 class dxfWriter;
-class HandleAllocator;
-
-#if defined(_MSC_VER) && defined(LIBDXFRW_FORCE_TEST_SEAMS)
-#define LIBDXFRW_TEST_SEAM_NOINLINE __declspec(dllexport) __declspec(noinline)
-#else
-#define LIBDXFRW_TEST_SEAM_NOINLINE
-#endif
 
 /** Holds per-read-session name-resolution tables populated during DXF/DWG parsing. */
 class DRW_ParsingContext {
@@ -95,15 +89,6 @@ public:
 
 class dxfRW {
 public:
-    // The standalone-safe classifier is the default. LibreCAD's pinned
-    // bundled fork uses legacy widths for the disputed 260-269 and 482-998
-    // ranges; downstream adapters migrating from that fork may opt in
-    // explicitly without changing existing callers' behavior.
-    enum class DxfCompatibilityProfile : std::uint8_t {
-        StandaloneSafe,
-        LibreCadMasterLegacy
-    };
-
     dxfRW(const char* name);
     dxfRW(const dxfRW&) = delete;
     dxfRW& operator=(const dxfRW&) = delete;
@@ -111,31 +96,6 @@ public:
     dxfRW& operator=(dxfRW&&) = delete;
     ~dxfRW();
     void setDebug(DRW::DebugLevel lvl);
-    /**
-     * Select the DXF classifier profile used by subsequent read, write, and
-     * raw-preservation operations. StandaloneSafe is the default and preserves
-     * the fail-closed handling of disputed binary widths. LibreCadMasterLegacy
-     * is an explicit opt-in for adapters migrating from LibreCAD's bundled
-     * fork; it is never selected implicitly from a version or file format.
-     */
-    void setDxfCompatibilityProfile(DxfCompatibilityProfile profile) noexcept;
-    /** Return the currently selected DXF compatibility profile. */
-    DxfCompatibilityProfile dxfCompatibilityProfile() const noexcept;
-    /**
-     * Set the aggregate record ceiling for each subsequent DXF read.
-     *
-     * The default is a resource limit of four million physical records, not a
-     * DXF semantic maximum. Set zero to reject the first record; callers that
-     * intentionally process larger inputs may raise the limit. The setting is
-     * applied independently to each file-backed or in-memory read session.
-     */
-    void setDxfReadRecordBudget(std::size_t maxRecords) noexcept {
-        m_dxfReadRecordBudget = maxRecords;
-    }
-    /** Return the aggregate record ceiling used by subsequent DXF reads. */
-    std::size_t dxfReadRecordBudget() const noexcept {
-        return m_dxfReadRecordBudget;
-    }
     /// reads the file specified in constructor
     /*!
      * An interface must be provided. It is used by the class to signal various
@@ -146,12 +106,22 @@ public:
      */
     [[nodiscard]] bool read(DRW_Interface *interface_, bool ext);
     [[nodiscard]] bool readAscii(DRW_Interface *interface_, bool ext, std::string& content);
+    /** Select before read()/readAscii(); the choice applies to each new reader.
+     * Recovery interprets only known pre-R2007 default/ANSI_1252 DXF input as
+     * UTF-8. It cannot identify mixed encodings or recover arbitrary raw
+     * metadata. No header or writer encoding is changed; save a corrected copy.
+     */
+    void setDxfTextEncoding(DRW::DxfTextEncoding encoding) noexcept {
+        m_dxfTextEncoding = encoding;
+    }
     void setBinary(bool b) {binFile = b;}
 
     [[nodiscard]] bool write(DRW_Interface *interface_, DRW::Version ver, bool bin);
+    /// Requires a nonnull per-call verifier; ordinary write remains unchecked.
+    [[nodiscard]] bool writeVerified(DRW_Interface *interface_, DRW::Version ver,
+                                    bool bin, DRW_StagedFileVerifier verifier,
+                                    void* context);
     bool writeLineType(DRW_LType *ent);
-    bool writeDictionary(DRW_Dictionary *ent);
-    bool writeXRecord(DRW_XRecord *ent);
     bool writeLayer(DRW_Layer *ent);
     bool writeDimstyle(DRW_Dimstyle *ent);
     bool writeTextstyle(DRW_Textstyle *ent);
@@ -271,11 +241,24 @@ public:
      * write(), so a re-emitted raw OBJECT/ENTITY cannot collide with either a
      * freshly-minted handle or a fixed-low structural handle. Returns false and
      * latches the writer when the handle space is exhausted. */
-    bool reserveHandle(std::uint32_t h);
+    bool reserveHandle(std::uint32_t h) {
+        try {
+            m_handleAllocator.reserve(h);
+            return true;
+        } catch (...) {
+            m_handleReservationFailed = true;
+            ++m_reservationFailureGeneration;
+            return false;
+        }
+    }
     /*!< High-water mark of the handle allocator (one past the largest handle
      * reserved or minted so far). Used to populate $HANDSEED. Mirrors
      * dwgWriter::highWaterHandle. */
-    std::uint32_t highWaterHandle() const;
+    std::uint32_t highWaterHandle() const { return m_handleAllocator.current(); }
+    /*!< Whether reserveHandle() was called for @p h. */
+    bool isReservedHandle(std::uint32_t h) const {
+        return m_handleAllocator.isExplicitlyReserved(h);
+    }
     /*!< Register the CLASS records to emit in the DXF CLASSES section. The
      * filter supplies source definitions and recomputes instance counts from
      * raw and typed records selected for output. */
@@ -320,11 +303,14 @@ public:
     }
     /*!< Register GROUP objects to typed-emit in the regenerated OBJECTS section
      * (DXF write path only). Each carries its name/description/flags and the
-     * member entity SOURCE handles (DRW_Group::m_entityHandles). The codec mints
-     * a fresh group handle, injects the (name, minted-handle) entry into the
-     * ACAD_GROUP D dict, and emits the GROUP with 340 references resolved through
-     * the writeEntity source->minted map (members absent from the map — consumed
-     * or filtered entities — are skipped, never emitted as a dangling 340).
+     * member entity SOURCE handles (DRW_Group::m_entityHandles). A GROUP whose
+     * handle the caller reserved (reserveHandle) is emitted under it, so that
+     * references written before OBJECTS — its members' reactors — can name it;
+     * any other GROUP, or a second one with the same handle, gets a fresh
+     * handle. The codec injects the (name, handle) entry into the ACAD_GROUP D
+     * dict, and emits the GROUP with 340 references resolved through the
+     * writeEntity source->minted map (members absent from the map — consumed or
+     * filtered entities — are skipped, never emitted as a dangling 340).
      * Empty by default. */
     void setGroups(const std::vector<DRW_Group> &groups) {
         m_groups = groups;
@@ -342,21 +328,37 @@ public:
      * no leading zeros), so a caller can build a 350/330 reference string that
      * byte-matches the re-emitted handle (e.g. a remapped root-dict entry). */
     std::string toHexStrHandle(std::uint32_t h) { return toHexStr(h); }
-    /*!< Register source-handle remaps applied to raw and typed DXF output.
-     * Empty by default (source handles are preserved verbatim). */
+    /*!< Register a handle-remap applied by writeRawDxfObject to every raw
+     * object/entity it emits: the object's own code-5/105 handle and every
+     * handle-reference group (codes 320-369, 1005, plus 102-group reactor 330s)
+     * whose value is a remapped handle is rewritten to the new handle. Empty by
+     * default (raw handles preserved verbatim). Keys/values are numeric handles. */
     void setHandleRemap(const std::map<std::uint32_t, std::uint32_t> &remap) {
+        m_explicitHandleRemap = remap;
         m_handleRemap = remap;
     }
-    /*!< Register source linetypes so metadata attached to the three mandatory
-     * canonical rows can be emitted before the LTYPE table is closed. */
-    void setCanonicalLineTypeMetadata(
-        const std::vector<DRW_LType> &lineTypes) {
-        m_canonicalLineTypeMetadata = lineTypes;
+    //! Add one remap without replacing an existing one for the handle.
+    void addHandleRemap(std::uint32_t from, std::uint32_t to) {
+        m_explicitHandleRemap.emplace(from, to);
+        m_handleRemap.emplace(from, to);
+    }
+    //! Add a handle remap derived during this DXF write only.
+    void addDxfWriteHandleRemap(std::uint32_t from, std::uint32_t to) {
+        m_handleRemap.emplace(from, to);
     }
     std::uint32_t remapHandle(std::uint32_t handle) const {
         auto it = m_handleRemap.find(handle);
         return it == m_handleRemap.end() ? handle : it->second;
     }
+    /*!< Map a handle an entity or table record names in its reactors or
+     * extension dictionary to the handle its target is written under; 0 leaves
+     * the reference out. Without a resolver the handles are written as given. */
+    void setReferenceResolver(std::function<std::uint32_t(std::uint32_t)> resolver) {
+        m_referenceResolver = std::move(resolver);
+    }
+    /*!< What the last write left out or simplified because the target version
+     * cannot hold it, by description, with a count. */
+    const std::map<std::string, std::size_t> &leftOut() const { return m_leftOut; }
     //! Resolve a source entity handle after writeEntity() minted its DXF handle.
     std::uint32_t remapEntityHandle(std::uint32_t sourceHandle) const;
     //! Reserve the future code-5 handle for a source entity before table
@@ -371,11 +373,11 @@ public:
     void markSourceHandleAmbiguous(std::uint32_t sourceHandle);
 
     DRW::Version getVersion() const;
+    //! The version a read file declares in $ACADVER. getVersion() gives the
+    //! version it was decoded as, which is one for R13-R2004 and one for
+    //! R2007 and later.
+    DRW::Version getSourceVersion() const;
     DRW::error getError() const;
-    /// Snapshot the first failure and bounded cleanup evidence from the most
-    /// recent read/write operation.  The legacy getError() value remains the
-    /// compatibility channel.
-    DRW_OperationDiagnostic getLastDiagnostic() const;
 
     std::uint32_t getBlockRecordHandleToWrite(const std::string& blockName) const;
     std::uint32_t getTextStyleHandle(const std::string& styleName) const;
@@ -383,6 +385,8 @@ public:
     DRW_WritingContext* getWritingContext() { return &m_writingContext; }
 
 private:
+    bool writeImpl(DRW_Interface *interface_, DRW::Version ver, bool bin,
+                   DRW_StagedFileVerifier verifier, void* context);
     enum class DxfEntityBoundary {
         NextEntity,
         EndSection,
@@ -391,10 +395,7 @@ private:
     };
 
     /// used by read() to parse the content of the file
-#if defined(_MSC_VER) && defined(LIBDXFRW_FORCE_TEST_SEAMS)
-public:
-#endif
-    LIBDXFRW_TEST_SEAM_NOINLINE bool processDxf();
+    bool processDxf();
     bool processRawDxfSection(const std::string& sectionName);
     bool processHeader();
     bool processClasses();
@@ -545,9 +546,8 @@ public:
      * clobber reader->type to STRING, so neither getString() nor type can be
      * trusted for them — that was the A1/A4 capture bug). ASCII-DXF only. Also
      * latches code 5 -> handle and code 330 -> parentHandle. */
-    LIBDXFRW_TEST_SEAM_NOINLINE bool captureRawGroup(DRW_RawDxfObject &obj, int code,
-                         bool validateHandles = false,
-                         bool selfHandle = true);
+    bool captureRawGroup(DRW_RawDxfObject &obj, int code,
+                         bool validateHandles = false, bool selfHandle = true);
     bool captureRawDxfApplicationGroup(DRW_RawDxfObject &obj,
                                        std::list<std::list<DRW_Variant>> &appData,
                                        std::vector<std::uint32_t> &reactorHandles,
@@ -582,12 +582,10 @@ public:
         SourceHandleInsert,
         SourceHandleErase,
         AmbiguousSourceHandleInsert,
-        WrittenSourceEntityHandleInsert,
-        ModelerSourceHandleInsert,
         ImageReactorInsert
     };
     struct DxfWriteMutation {
-        DxfWriteMutationKind kind {DxfWriteMutationKind::BlockMapInsert};
+        DxfWriteMutationKind kind;
         std::string key;
         std::uint32_t handle {0};
         std::uint32_t previousHandle {0};
@@ -597,7 +595,9 @@ public:
     bool emitBlockRecord(const PendingDxfBlockRecord& record);
     // captureSourceHandle=false on the VERTEX/SEQEND parent re-entries
     // (writePolyline/writeInsert) so they do not pollute the source->minted map.
-    bool rejectUnsupportedDxfWrite() noexcept;
+    //! Leaves out a record the version being written has no place for, and
+    //! counts it in leftOut(); the record's writer returns what this does.
+    bool leaveOutUnsupported(const char *recordName) noexcept;
     bool failDxfWrite() noexcept;
     bool writeRequiredString(int code, const std::string& value);
     bool allocateDxfHandle(std::uint32_t& handle) noexcept;
@@ -607,10 +607,10 @@ public:
     bool preflightEntity(const DRW_Entity *ent);
     bool preflightTableEntry(const DRW_TableEntry *ent);
     bool preflightDxfClasses();
-    LIBDXFRW_TEST_SEAM_NOINLINE bool validateHatchPayload(const DRW_Hatch *ent) const;
+    bool validateHatchPayload(const DRW_Hatch *ent) const;
     bool writeEntity(DRW_Entity *ent, bool captureSourceHandle = true,
                      std::uint32_t ownerOverride = DRW::NoHandle);
-    bool writeSequenceEnd(std::uint32_t ownerHandle);
+    bool writeSequenceEnd(const DRW_Entity &owner);
     bool writeArcDimension(DRW_DimArc *d);
     bool writeLargeRadialDimension(DRW_DimLargeRadial *d);
     bool writeTables();
@@ -620,9 +620,9 @@ public:
     /* Entity-flavoured overload: entities own extData via shared_ptr, table
      * records own raw pointers. Same DXF codes, different storage. */
     bool writeExtData(const std::vector<std::shared_ptr<DRW_Variant>> &ed);
-    bool writeMTextBackground(DRW_MText *ent);
     bool writeEmbeddedMText(DRW_MText *ent);
     bool writeAttributeR2018Features(DRW_Attrib *ent);
+    void writeMTextContent(const std::string& utf8);
     /*!< F4 — emit a 330 owner handle for a typed data-only OBJECT (the record's
      * parentHandle when nonzero, else root dict "C" so it is reachable and not
      * pruned as an orphan); no-op pre-R2000 (DXF has no OBJECTS 330 then). */
@@ -631,50 +631,28 @@ public:
                            const std::vector<UTF8STRING> &rawValues,
                            bool hasRawValues,
                            DRW::Version sourceVersion,
-                           bool remapSourceHandles = true,
-                           bool useLegacyClassifier = false);
-    LIBDXFRW_TEST_SEAM_NOINLINE bool writeRawDxfSection(const DRW_RawDxfSection &section);
-    bool remapAcdsAsmDataOwnerHandles(DRW_RawDxfSection &section);
+                           bool remapSourceHandles = true);
+    bool writeRawDxfSection(const DRW_RawDxfSection &section);
     void writePlotSettingsFields(const DRW_PlotSettings *ent);
     /*use version from dwgutil.h*/
     std::string toHexStr(std::uint32_t n);
     std::string toHexStr(int n);// compatibility overload for legacy callers
     bool writeAppData(const std::list<std::list<DRW_Variant>> &appData);
     bool writeTableEntryAppData(const DRW_TableEntry& entry);
-    std::uint32_t remapObjectHandle(std::uint32_t handle) const noexcept;
 
     bool setError(const DRW::error lastError);
-    bool failDxfReadBudget();
-
-    LIBDXFRW_TEST_SEAM_NOINLINE void beginOperationDiagnostic(DRW::OperationKind kind);
-#if defined(_MSC_VER) && defined(LIBDXFRW_FORCE_TEST_SEAMS)
-private:
-#endif
-    void recordOperationDiagnostic(DRW::OperationPhase phase,
-                                   DRW::OperationCause cause,
-                                   const char* code,
-                                   const char* message,
-                                   std::uint64_t offset = 0,
-                                   bool hasOffset = false,
-                                   std::uint32_t handle = 0,
-                                   bool hasHandle = false,
-                                   bool secondary = false);
-    void recordOperationDiagnosticForError(DRW::error value);
-    void recordInvalidRawHandleDiagnostic();
+    void noteTableRecordHandle(std::uint32_t source, std::uint32_t written);
 
 private:
     DRW::Version version { DRW::UNKNOWNV };
+    DRW::Version m_sourceVersion { DRW::UNKNOWNV };
     DRW::error error {DRW::BAD_NONE};
     bool m_writeError {false};
-    // Internal compatibility-probe switch. The standalone-safe classifier
-    // remains the default for all public read/write calls.
-    bool m_useTargetLegacyClassifier {false};
     std::string fileName;
     std::string codePage;
     bool binFile {false};
-    std::size_t m_dxfReadRecordBudget {
-        4u * 1024u * 1024u};
     std::unique_ptr<dxfReader> reader;
+    DRW::DxfTextEncoding m_dxfTextEncoding {DRW::DxfTextEncoding::Declared};
     std::unique_ptr<dxfWriter> writer;
     DRW_Interface *iface {nullptr};
     DRW_Header header;
@@ -690,14 +668,13 @@ private:
     /// every raw-net handle the filter reserves before write(); next() then
     /// skips that whole set, so a minted handle can never duplicate a fixed-low
     /// or preserved-raw handle. Replaces the old `int entCount` + handle floor.
-    std::unique_ptr<HandleAllocator> m_handleAllocator;
+    HandleAllocator m_handleAllocator;
     bool m_handleReservationFailed {false};
     // A reservation may be requested before write().  Generations distinguish
     // a new failure from the failure already consumed by an earlier attempt,
     // so a codec can be retried without silently hiding a fresh overflow.
     std::uint64_t m_reservationFailureGeneration {0};
     std::uint64_t m_consumedReservationFailureGeneration {0};
-    DRW_OperationDiagnostic m_lastDiagnostic;
     std::vector<DRW_Class> m_dxfClasses;
     bool m_dxfClassesFrozen {false};
     std::vector<DRW_RawDxfSection> m_rawDxfSections;
@@ -706,15 +683,22 @@ private:
     /// Populated via setNamedDictObjects; empty by default so a fresh write is
     /// byte-identical.
     std::vector<DRW_Dictionary> m_namedDictObjects;
-    /// Source linetypes used to attach metadata to canonical mandatory rows.
-    std::vector<DRW_LType> m_canonicalLineTypeMetadata;
     /// GROUP objects to typed-emit in writeObjects (DXF path). Populated via
     /// setGroups; empty by default so a fresh write is byte-identical.
     std::vector<DRW_Group> m_groups;
-    /// Numeric handle -> replacement handle, applied by writeRawDxfObject to the
-    /// few raw objects whose original handle collides with a fixed structural
-    /// literal. Empty by default (raw handles emitted verbatim).
+    /// Caller-provided and current-write handle remaps.
     std::map<std::uint32_t, std::uint32_t> m_handleRemap;
+    /// Remaps supplied by callers; retained when a new write session starts.
+    std::map<std::uint32_t, std::uint32_t> m_explicitHandleRemap;
+    std::function<std::uint32_t(std::uint32_t)> m_referenceResolver;
+    std::map<std::string, std::size_t> m_leftOut;
+    void noteLeftOut(const char *what) { ++m_leftOut[what]; }
+    std::uint32_t resolveReference(std::uint32_t handle) const {
+        return handle == 0 || !m_referenceResolver ? handle : m_referenceResolver(handle);
+    }
+    std::vector<std::uint32_t> resolveReferences(const std::vector<std::uint32_t> &handles) const;
+    std::list<std::list<DRW_Variant>> resolveAppDataReferences(
+        const std::list<std::list<DRW_Variant>> &appData);
     bool wlayer0 {false};
     bool dimstyleStd {false};
     bool applyExt {false};
@@ -734,17 +718,11 @@ private:
     std::uint32_t currHandle {DRW::NoHandle};
 
     DRW_ParsingContext m_readingContext;
-    /// Whether the OBJECTS section being read has already yielded a
-    /// DICTIONARY. The DXF specification puts the named object dictionary
-    /// first, which is one of the two tests that tell the root apart from a
-    /// named dictionary that simply omits its owner group.
-    bool m_objectsDictionarySeen {false};
     DRW_WritingContext m_writingContext;
     // Raw carriers retain source code-5 lexemes up to DWG's 64-bit handle
     // width; keep exact values for duplicate detection during one read.
     std::set<std::uint64_t> m_readRawHandles;
 };
 
-#undef LIBDXFRW_TEST_SEAM_NOINLINE
 
 #endif // LIBDXFRW_H

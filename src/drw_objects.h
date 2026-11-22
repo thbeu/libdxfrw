@@ -1086,25 +1086,6 @@ public:
   static constexpr std::uint32_t kMaxLightCount = 100000;
 
   DRW_LightList() { reset(); }
-  DRW_LightList(const DRW_LightList& o): DRW_TableEntry(o),
-      m_classVersion(o.m_classVersion), m_lightCount(o.m_lightCount),
-      m_lights(o.m_lights), m_dxfInLightListSubclass(false),
-      m_dxfPendingLightHandle(0), m_dxfSeen90(0) {
-    tType = o.tType;
-  }
-  DRW_LightList& operator=(const DRW_LightList& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_classVersion = o.m_classVersion;
-      m_lightCount = o.m_lightCount;
-      m_lights = o.m_lights;
-      m_dxfInLightListSubclass = false;
-      m_dxfPendingLightHandle = 0;
-      m_dxfSeen90 = 0;
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset();
 
 protected:
@@ -1162,53 +1143,6 @@ public:
   static constexpr std::int32_t kMaxCustomDataCount = 100000;
 
   DRW_DataLink() { reset(); }
-  DRW_DataLink(const DRW_DataLink& o): DRW_TableEntry(o),
-      m_dataAdapter(o.m_dataAdapter), m_description(o.m_description),
-      m_tooltip(o.m_tooltip), m_connectionString(o.m_connectionString),
-      m_option(o.m_option), m_updateOption(o.m_updateOption),
-      m_value92(o.m_value92), m_year(o.m_year), m_month(o.m_month),
-      m_day(o.m_day), m_hour(o.m_hour), m_minute(o.m_minute),
-      m_seconds(o.m_seconds), m_milliseconds(o.m_milliseconds),
-      m_pathOption(o.m_pathOption), m_value93(o.m_value93),
-      m_updateStatus(o.m_updateStatus),
-      m_customDataCount(o.m_customDataCount), m_customData(o.m_customData),
-      m_hardOwnerHandle(o.m_hardOwnerHandle), m_dxfInDataLinkBody(false),
-      m_dxfInCustomData(false), m_dxfDataAdapterSeen(false),
-      m_dxfPendingTargetHandle(0), m_dxfHasPendingTargetHandle(false) {
-    tType = o.tType;
-  }
-  DRW_DataLink& operator=(const DRW_DataLink& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_dataAdapter = o.m_dataAdapter;
-      m_description = o.m_description;
-      m_tooltip = o.m_tooltip;
-      m_connectionString = o.m_connectionString;
-      m_option = o.m_option;
-      m_updateOption = o.m_updateOption;
-      m_value92 = o.m_value92;
-      m_year = o.m_year;
-      m_month = o.m_month;
-      m_day = o.m_day;
-      m_hour = o.m_hour;
-      m_minute = o.m_minute;
-      m_seconds = o.m_seconds;
-      m_milliseconds = o.m_milliseconds;
-      m_pathOption = o.m_pathOption;
-      m_value93 = o.m_value93;
-      m_updateStatus = o.m_updateStatus;
-      m_customDataCount = o.m_customDataCount;
-      m_customData = o.m_customData;
-      m_hardOwnerHandle = o.m_hardOwnerHandle;
-      m_dxfInDataLinkBody = false;
-      m_dxfInCustomData = false;
-      m_dxfDataAdapterSeen = false;
-      m_dxfPendingTargetHandle = 0;
-      m_dxfHasPendingTargetHandle = false;
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset() {
     DRW_TableEntry::reset();
     tType = DRW::DATALINK;
@@ -1279,30 +1213,6 @@ class DRW_GeoMapImage : public DRW_TableEntry {
   SETOBJFRIENDS
 public:
   DRW_GeoMapImage() { reset(); }
-  DRW_GeoMapImage(const DRW_GeoMapImage& o): DRW_TableEntry(o),
-      m_classVersion(o.m_classVersion), m_insertionPoint(o.m_insertionPoint),
-      m_imageSize(o.m_imageSize), m_displayProps(o.m_displayProps),
-      m_clipping(o.m_clipping), m_brightness(o.m_brightness),
-      m_contrast(o.m_contrast), m_fade(o.m_fade),
-      m_dxfInGeoMapImageBody(false) {
-    tType = o.tType;
-  }
-  DRW_GeoMapImage& operator=(const DRW_GeoMapImage& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_classVersion = o.m_classVersion;
-      m_insertionPoint = o.m_insertionPoint;
-      m_imageSize = o.m_imageSize;
-      m_displayProps = o.m_displayProps;
-      m_clipping = o.m_clipping;
-      m_brightness = o.m_brightness;
-      m_contrast = o.m_contrast;
-      m_fade = o.m_fade;
-      m_dxfInGeoMapImageBody = false;
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset() {
     DRW_TableEntry::reset();
     tType = DRW::GEOMAPIMAGE;
@@ -1370,35 +1280,6 @@ public:
   static constexpr std::size_t kMaxBoundaryPoints = 10000;
 
   DRW_SpatialFilter() { reset(); }
-  DRW_SpatialFilter(const DRW_SpatialFilter& o): DRW_TableEntry(o),
-      m_dxfCode40Values(), m_boundaryPoints(o.m_boundaryPoints),
-      m_normal(o.m_normal), m_origin(o.m_origin),
-      m_displayBoundary(o.m_displayBoundary),
-      m_clipFrontPlane(o.m_clipFrontPlane),
-      m_clipBackPlane(o.m_clipBackPlane), m_frontDistance(o.m_frontDistance),
-      m_backDistance(o.m_backDistance),
-      m_inverseInsertTransform(o.m_inverseInsertTransform),
-      m_insertTransform(o.m_insertTransform) {
-    tType = o.tType;
-  }
-  DRW_SpatialFilter& operator=(const DRW_SpatialFilter& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_dxfCode40Values.clear();
-      m_boundaryPoints = o.m_boundaryPoints;
-      m_normal = o.m_normal;
-      m_origin = o.m_origin;
-      m_displayBoundary = o.m_displayBoundary;
-      m_clipFrontPlane = o.m_clipFrontPlane;
-      m_clipBackPlane = o.m_clipBackPlane;
-      m_frontDistance = o.m_frontDistance;
-      m_backDistance = o.m_backDistance;
-      m_inverseInsertTransform = o.m_inverseInsertTransform;
-      m_insertTransform = o.m_insertTransform;
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset();
 
 protected:
@@ -1442,63 +1323,6 @@ public:
   static constexpr std::int32_t kMaxMeshItems = 50000;
 
   DRW_GeoData() { reset(); }
-  DRW_GeoData(const DRW_GeoData& o): DRW_TableEntry(o),
-      m_dxfInGeoDataSubclass(false), m_dxfSourcePointIndex(0),
-      m_dxfTargetPointIndex(0), m_dxfFaceIndex(0), m_version(o.m_version),
-      m_hostBlockHandle(o.m_hostBlockHandle),
-      m_coordinatesType(o.m_coordinatesType), m_designPoint(o.m_designPoint),
-      m_referencePoint(o.m_referencePoint), m_upDirection(o.m_upDirection),
-      m_northDirection(o.m_northDirection),
-      m_horizontalUnitScale(o.m_horizontalUnitScale),
-      m_verticalUnitScale(o.m_verticalUnitScale),
-      m_horizontalUnits(o.m_horizontalUnits),
-      m_verticalUnits(o.m_verticalUnits),
-      m_scaleEstimationMethod(o.m_scaleEstimationMethod),
-      m_userSpecifiedScaleFactor(o.m_userSpecifiedScaleFactor),
-      m_enableSeaLevelCorrection(o.m_enableSeaLevelCorrection),
-      m_seaLevelElevation(o.m_seaLevelElevation),
-      m_coordinateProjectionRadius(o.m_coordinateProjectionRadius),
-      m_coordinateSystemDefinition(o.m_coordinateSystemDefinition),
-      m_geoRssTag(o.m_geoRssTag), m_observationFromTag(o.m_observationFromTag),
-      m_observationToTag(o.m_observationToTag),
-      m_observationCoverageTag(o.m_observationCoverageTag),
-      m_points(o.m_points), m_faces(o.m_faces) {
-    tType = o.tType;
-  }
-  DRW_GeoData& operator=(const DRW_GeoData& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_dxfInGeoDataSubclass = false;
-      m_dxfSourcePointIndex = 0;
-      m_dxfTargetPointIndex = 0;
-      m_dxfFaceIndex = 0;
-      m_version = o.m_version;
-      m_hostBlockHandle = o.m_hostBlockHandle;
-      m_coordinatesType = o.m_coordinatesType;
-      m_designPoint = o.m_designPoint;
-      m_referencePoint = o.m_referencePoint;
-      m_upDirection = o.m_upDirection;
-      m_northDirection = o.m_northDirection;
-      m_horizontalUnitScale = o.m_horizontalUnitScale;
-      m_verticalUnitScale = o.m_verticalUnitScale;
-      m_horizontalUnits = o.m_horizontalUnits;
-      m_verticalUnits = o.m_verticalUnits;
-      m_scaleEstimationMethod = o.m_scaleEstimationMethod;
-      m_userSpecifiedScaleFactor = o.m_userSpecifiedScaleFactor;
-      m_enableSeaLevelCorrection = o.m_enableSeaLevelCorrection;
-      m_seaLevelElevation = o.m_seaLevelElevation;
-      m_coordinateProjectionRadius = o.m_coordinateProjectionRadius;
-      m_coordinateSystemDefinition = o.m_coordinateSystemDefinition;
-      m_geoRssTag = o.m_geoRssTag;
-      m_observationFromTag = o.m_observationFromTag;
-      m_observationToTag = o.m_observationToTag;
-      m_observationCoverageTag = o.m_observationCoverageTag;
-      m_points = o.m_points;
-      m_faces = o.m_faces;
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset();
 
 protected:
@@ -1680,7 +1504,7 @@ public:
     dimdsep = '.';
     dimlwd = dimlwe = -2;
     // Phase 3A.1: R2007+/R2010+ members + handle refs.
-    dimjogang = 0.0;
+    dimjogang = M_PI / 4.0;
     dimtfill = dimtfillclr = dimarcsym = 0;
     dimtxtdirection = 0;
     dimaltmzf = dimmzf = 1.0;
@@ -1774,7 +1598,7 @@ public:
   int dimlwe;           /*!< code 372 V2000+ */
   // Phase 3A.1: R2007+ numeric/color members (dwg.spec:4766-4790).
   // dimfxl/dimfxlon already exist above — do not re-add.
-  double dimjogang{0.0}; /*!< code 50  BD  V2007+ */
+  double dimjogang{M_PI / 4.0}; /*!< code 50  BD  V2007+, radians */
   int dimtfill{0};       /*!< code 69  BS  V2007+ */
   int dimtfillclr{0};    /*!< code 70  CMC V2007+ */
   int dimarcsym{0};      /*!< code 90  BS  V2007+ */
@@ -2891,25 +2715,6 @@ public:
   static constexpr std::size_t kMaxEntries = 100000;
 
   DRW_Dictionary() { reset(); }
-  DRW_Dictionary(const DRW_Dictionary& o): DRW_TableEntry(o),
-      cloning(o.cloning), hardOwner(o.hardOwner), m_entries(o.m_entries),
-      countCap(o.countCap), m_dwgEntriesComplete(o.m_dwgEntriesComplete) {
-    tType = o.tType;
-    m_pendingEntryName.clear();
-  }
-  DRW_Dictionary& operator=(const DRW_Dictionary& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      cloning = o.cloning;
-      hardOwner = o.hardOwner;
-      m_entries = o.m_entries;
-      countCap = o.countCap;
-      m_dwgEntriesComplete = o.m_dwgEntriesComplete;
-      m_pendingEntryName.clear();
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset() {
     tType = DRW::DICTIONARY;
     cloning = 0;
@@ -2944,7 +2749,6 @@ protected:
 public:
   struct Entry {
     UTF8STRING m_name;
-    // Some valid DWGs encode a dictionary entry with a null child reference.
     std::uint32_t m_handle = 0;
   };
   int cloning;                  /*!< duplicate-record handling (BS) */
@@ -2973,20 +2777,6 @@ public:
   static constexpr std::uint16_t kDwgClassNum = 513;
 
   DRW_DictionaryWithDefault() { reset(); }
-  DRW_DictionaryWithDefault(const DRW_DictionaryWithDefault& o):
-      DRW_Dictionary(o), m_defaultEntryHandle(o.m_defaultEntryHandle),
-      m_dxfDefaultEntrySeen(false) {
-    tType = DRW::DICTIONARYWDFLT;
-  }
-  DRW_DictionaryWithDefault& operator=(const DRW_DictionaryWithDefault& o) {
-    if (this != &o) {
-      DRW_Dictionary::operator=(o);
-      m_defaultEntryHandle = o.m_defaultEntryHandle;
-      m_dxfDefaultEntrySeen = false;
-      tType = DRW::DICTIONARYWDFLT;
-    }
-    return *this;
-  }
   void reset() {
     DRW_Dictionary::reset();
     tType = DRW::DICTIONARYWDFLT;
@@ -3044,27 +2834,6 @@ class DRW_XRecord : public DRW_TableEntry {
   SETOBJFRIENDS
 public:
   DRW_XRecord() { reset(); }
-  DRW_XRecord(const DRW_XRecord& o): DRW_TableEntry(o),
-      m_cloning(o.m_cloning), m_values(o.m_values),
-      m_handleValues(o.m_handleValues), m_dataEntries(o.m_dataEntries),
-      m_rawData(o.m_rawData), m_rawDataValid(o.m_rawDataValid),
-      m_dxfBodySeen(false) {
-    tType = o.tType;
-  }
-  DRW_XRecord& operator=(const DRW_XRecord& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_cloning = o.m_cloning;
-      m_values = o.m_values;
-      m_handleValues = o.m_handleValues;
-      m_dataEntries = o.m_dataEntries;
-      m_rawData = o.m_rawData;
-      m_rawDataValid = o.m_rawDataValid;
-      m_dxfBodySeen = false;
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset() {
     tType = DRW::XRECORD;
     m_cloning = 0;
@@ -3379,28 +3148,6 @@ public:
   static constexpr std::size_t kMaxEntries = 100000;
 
   DRW_SortEntsTable() { reset(); }
-  DRW_SortEntsTable(const DRW_SortEntsTable& o): DRW_TableEntry(o),
-      m_sortHandles(o.m_sortHandles),
-      m_blockOwnerHandle(o.m_blockOwnerHandle),
-      m_entityHandles(o.m_entityHandles), m_dxfInBody(false),
-      m_dxfHasBlockOwner(false), m_dxfPendingEntity(std::nullopt),
-      m_dwgEntriesComplete(o.m_dwgEntriesComplete) {
-    tType = o.tType;
-  }
-  DRW_SortEntsTable& operator=(const DRW_SortEntsTable& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_sortHandles = o.m_sortHandles;
-      m_blockOwnerHandle = o.m_blockOwnerHandle;
-      m_entityHandles = o.m_entityHandles;
-      m_dxfInBody = false;
-      m_dxfHasBlockOwner = false;
-      m_dxfPendingEntity.reset();
-      m_dwgEntriesComplete = o.m_dwgEntriesComplete;
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset() {
     tType = DRW::SORTENTSTABLE;
     m_sortHandles.clear();
@@ -3526,59 +3273,6 @@ public:
   static constexpr std::uint16_t kDwgClassNumIbl = 545;
   static constexpr std::uint16_t kDwgClassNumImage = 546;
   DRW_Background() { tType = DRW::BACKGROUND; }
-  DRW_Background(const DRW_Background& o):
-      DRW_TableEntry(o), m_kind(o.m_kind), m_classVersion(o.m_classVersion),
-      m_solidColor(o.m_solidColor), m_colorTop(o.m_colorTop),
-      m_colorMiddle(o.m_colorMiddle), m_colorBottom(o.m_colorBottom),
-      m_horizon(o.m_horizon), m_height(o.m_height), m_rotation(o.m_rotation),
-      m_colorSkyZenith(o.m_colorSkyZenith),
-      m_colorSkyHorizon(o.m_colorSkyHorizon),
-      m_colorUndergroundHorizon(o.m_colorUndergroundHorizon),
-      m_colorUndergroundAzimuth(o.m_colorUndergroundAzimuth),
-      m_colorNear(o.m_colorNear), m_colorFar(o.m_colorFar),
-      m_fileName(o.m_fileName), m_fitToScreen(o.m_fitToScreen),
-      m_maintainAspect(o.m_maintainAspect), m_useTiling(o.m_useTiling),
-      m_offset(o.m_offset), m_scale(o.m_scale), m_iblName(o.m_iblName),
-      m_enabled(o.m_enabled), m_displayImage(o.m_displayImage),
-      m_secondaryBackgroundHandle(o.m_secondaryBackgroundHandle),
-      m_sunHandle(o.m_sunHandle), m_seen90(0), m_seen290(0) {
-    tType = DRW::BACKGROUND;
-  }
-  DRW_Background& operator=(const DRW_Background& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_kind = o.m_kind;
-      m_classVersion = o.m_classVersion;
-      m_solidColor = o.m_solidColor;
-      m_colorTop = o.m_colorTop;
-      m_colorMiddle = o.m_colorMiddle;
-      m_colorBottom = o.m_colorBottom;
-      m_horizon = o.m_horizon;
-      m_height = o.m_height;
-      m_rotation = o.m_rotation;
-      m_colorSkyZenith = o.m_colorSkyZenith;
-      m_colorSkyHorizon = o.m_colorSkyHorizon;
-      m_colorUndergroundHorizon = o.m_colorUndergroundHorizon;
-      m_colorUndergroundAzimuth = o.m_colorUndergroundAzimuth;
-      m_colorNear = o.m_colorNear;
-      m_colorFar = o.m_colorFar;
-      m_fileName = o.m_fileName;
-      m_fitToScreen = o.m_fitToScreen;
-      m_maintainAspect = o.m_maintainAspect;
-      m_useTiling = o.m_useTiling;
-      m_offset = o.m_offset;
-      m_scale = o.m_scale;
-      m_iblName = o.m_iblName;
-      m_enabled = o.m_enabled;
-      m_displayImage = o.m_displayImage;
-      m_secondaryBackgroundHandle = o.m_secondaryBackgroundHandle;
-      m_sunHandle = o.m_sunHandle;
-      m_seen90 = 0;
-      m_seen290 = 0;
-      tType = DRW::BACKGROUND;
-    }
-    return *this;
-  }
 
   Kind m_kind = Solid;
   std::int32_t m_classVersion = 0;
@@ -3667,27 +3361,6 @@ public:
   static constexpr std::size_t kMaxPathLength = 1u << 20;
 
   DRW_NavisworksModelDef() { reset(); }
-  DRW_NavisworksModelDef(const DRW_NavisworksModelDef& o):
-      DRW_TableEntry(o), m_flags(o.m_flags), m_path(o.m_path),
-      m_status(o.m_status), m_minExtent(o.m_minExtent),
-      m_maxExtent(o.m_maxExtent),
-      m_hostDrawingVisibility(o.m_hostDrawingVisibility), m_seen290(0) {
-    tType = DRW::NAVISWORKSMODELDEF;
-  }
-  DRW_NavisworksModelDef& operator=(const DRW_NavisworksModelDef& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_flags = o.m_flags;
-      m_path = o.m_path;
-      m_status = o.m_status;
-      m_minExtent = o.m_minExtent;
-      m_maxExtent = o.m_maxExtent;
-      m_hostDrawingVisibility = o.m_hostDrawingVisibility;
-      m_seen290 = 0;
-      tType = DRW::NAVISWORKSMODELDEF;
-    }
-    return *this;
-  }
   void reset();
 
   std::int32_t m_flags = 0;             /*!< code 70 / DWG BS */
@@ -3730,37 +3403,6 @@ public:
   static constexpr std::size_t kMaxColorSchemeLength = 1u << 20;
 
   DRW_PointCloudColorMap() { reset(); }
-  DRW_PointCloudColorMap(const DRW_PointCloudColorMap& o):
-      DRW_TableEntry(o), m_classVersion(o.m_classVersion),
-      m_defaultIntensityColorScheme(o.m_defaultIntensityColorScheme),
-      m_defaultElevationColorScheme(o.m_defaultElevationColorScheme),
-      m_defaultClassificationColorScheme(o.m_defaultClassificationColorScheme),
-      m_colorRampCount(o.m_colorRampCount), m_colorRamps(o.m_colorRamps),
-      m_classificationColorRampCount(o.m_classificationColorRampCount),
-      m_classificationColorRamps(o.m_classificationColorRamps),
-      m_dxfClassification(false), m_dxfActiveRamp(-1),
-      m_dxfDefaultSchemeCount(0) {
-    tType = DRW::POINTCLOUDCOLORMAP;
-  }
-  DRW_PointCloudColorMap& operator=(const DRW_PointCloudColorMap& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_classVersion = o.m_classVersion;
-      m_defaultIntensityColorScheme = o.m_defaultIntensityColorScheme;
-      m_defaultElevationColorScheme = o.m_defaultElevationColorScheme;
-      m_defaultClassificationColorScheme =
-          o.m_defaultClassificationColorScheme;
-      m_colorRampCount = o.m_colorRampCount;
-      m_colorRamps = o.m_colorRamps;
-      m_classificationColorRampCount = o.m_classificationColorRampCount;
-      m_classificationColorRamps = o.m_classificationColorRamps;
-      m_dxfClassification = false;
-      m_dxfActiveRamp = -1;
-      m_dxfDefaultSchemeCount = 0;
-      tType = DRW::POINTCLOUDCOLORMAP;
-    }
-    return *this;
-  }
   void reset();
 
   std::int32_t m_classVersion = 0; /*!< code 90 / DWG BS */
@@ -3802,67 +3444,6 @@ public:
   static constexpr std::int32_t kMaxDateCount = 10000;
   static constexpr std::int32_t kMaxHourCount = 10000;
   DRW_SunStudy() { reset(); }
-  DRW_SunStudy(const DRW_SunStudy& o):
-      DRW_TableEntry(o), m_classVersion(o.m_classVersion),
-      m_setupName(o.m_setupName), m_description(o.m_description),
-      m_sheetSetName(o.m_sheetSetName), m_sheetSubsetName(o.m_sheetSubsetName),
-      m_outputType(o.m_outputType), m_useSubset(o.m_useSubset),
-      m_selectDatesFromCalendar(o.m_selectDatesFromCalendar),
-      m_selectRangeOfDates(o.m_selectRangeOfDates),
-      m_lockViewports(o.m_lockViewports), m_labelViewports(o.m_labelViewports),
-      m_startTime(o.m_startTime), m_endTime(o.m_endTime),
-      m_interval(o.m_interval), m_shadePlotType(o.m_shadePlotType),
-      m_viewportCount(o.m_viewportCount), m_rowCount(o.m_rowCount),
-      m_columnCount(o.m_columnCount), m_spacing(o.m_spacing),
-      m_dates(o.m_dates), m_hours(o.m_hours),
-      m_pageSetupWizardHandle(o.m_pageSetupWizardHandle),
-      m_viewHandle(o.m_viewHandle),
-      m_visualStyleHandle(o.m_visualStyleHandle),
-      m_textStyleHandle(o.m_textStyleHandle), m_seen90(0), m_seen290(0),
-      m_dxfDateCountSeen(false), m_dxfHourCountSeen(false),
-      m_dxfDateValuesRemaining(0), m_dxfDateValue(0),
-      m_dxfHasPendingDateValue(false) {
-    tType = DRW::SUNSTUDY;
-  }
-  DRW_SunStudy& operator=(const DRW_SunStudy& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_classVersion = o.m_classVersion;
-      m_setupName = o.m_setupName;
-      m_description = o.m_description;
-      m_sheetSetName = o.m_sheetSetName;
-      m_sheetSubsetName = o.m_sheetSubsetName;
-      m_outputType = o.m_outputType;
-      m_useSubset = o.m_useSubset;
-      m_selectDatesFromCalendar = o.m_selectDatesFromCalendar;
-      m_selectRangeOfDates = o.m_selectRangeOfDates;
-      m_lockViewports = o.m_lockViewports;
-      m_labelViewports = o.m_labelViewports;
-      m_startTime = o.m_startTime;
-      m_endTime = o.m_endTime;
-      m_interval = o.m_interval;
-      m_shadePlotType = o.m_shadePlotType;
-      m_viewportCount = o.m_viewportCount;
-      m_rowCount = o.m_rowCount;
-      m_columnCount = o.m_columnCount;
-      m_spacing = o.m_spacing;
-      m_dates = o.m_dates;
-      m_hours = o.m_hours;
-      m_pageSetupWizardHandle = o.m_pageSetupWizardHandle;
-      m_viewHandle = o.m_viewHandle;
-      m_visualStyleHandle = o.m_visualStyleHandle;
-      m_textStyleHandle = o.m_textStyleHandle;
-      m_seen90 = 0;
-      m_seen290 = 0;
-      m_dxfDateCountSeen = false;
-      m_dxfHourCountSeen = false;
-      m_dxfDateValuesRemaining = 0;
-      m_dxfDateValue = 0;
-      m_dxfHasPendingDateValue = false;
-      tType = DRW::SUNSTUDY;
-    }
-    return *this;
-  }
 
   void reset();
 
@@ -3919,31 +3500,6 @@ public:
   static constexpr std::uint16_t kDwgType = 1310;
 
   DRW_MotionPath() { reset(); }
-  DRW_MotionPath(const DRW_MotionPath& o):
-      DRW_TableEntry(o), m_classVersion(o.m_classVersion),
-      m_cameraPathHandle(o.m_cameraPathHandle),
-      m_targetPathHandle(o.m_targetPathHandle),
-      m_viewTableHandle(o.m_viewTableHandle), m_frames(o.m_frames),
-      m_frameRate(o.m_frameRate), m_cornerDeceleration(o.m_cornerDeceleration),
-      m_seen90(0), m_seen340(0) {
-    tType = DRW::MOTIONPATH;
-  }
-  DRW_MotionPath& operator=(const DRW_MotionPath& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_classVersion = o.m_classVersion;
-      m_cameraPathHandle = o.m_cameraPathHandle;
-      m_targetPathHandle = o.m_targetPathHandle;
-      m_viewTableHandle = o.m_viewTableHandle;
-      m_frames = o.m_frames;
-      m_frameRate = o.m_frameRate;
-      m_cornerDeceleration = o.m_cornerDeceleration;
-      m_seen90 = 0;
-      m_seen340 = 0;
-      tType = DRW::MOTIONPATH;
-    }
-    return *this;
-  }
   void reset();
 
   std::int32_t m_classVersion = 0;      /*!< code 90 */
@@ -3975,22 +3531,6 @@ public:
   static constexpr std::uint16_t kDwgType = 1294;
 
   DRW_CurvePath() { reset(); }
-  DRW_CurvePath(const DRW_CurvePath& o):
-      DRW_TableEntry(o), m_classVersion(o.m_classVersion),
-      m_entityHandle(o.m_entityHandle), m_seen90(0), m_seen340(0) {
-    tType = DRW::CURVEPATH;
-  }
-  DRW_CurvePath& operator=(const DRW_CurvePath& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_classVersion = o.m_classVersion;
-      m_entityHandle = o.m_entityHandle;
-      m_seen90 = 0;
-      m_seen340 = 0;
-      tType = DRW::CURVEPATH;
-    }
-    return *this;
-  }
   void reset();
 
   std::int32_t m_classVersion = 0;  /*!< code 90 */
@@ -4017,22 +3557,6 @@ public:
   static constexpr std::uint16_t kDwgType = 1314;
 
   DRW_PointPath() { reset(); }
-  DRW_PointPath(const DRW_PointPath& o):
-      DRW_TableEntry(o), m_classVersion(o.m_classVersion),
-      m_point(o.m_point), m_seen90(0), m_seen10(0) {
-    tType = DRW::POINTPATH;
-  }
-  DRW_PointPath& operator=(const DRW_PointPath& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_classVersion = o.m_classVersion;
-      m_point = o.m_point;
-      m_seen90 = 0;
-      m_seen10 = 0;
-      tType = DRW::POINTPATH;
-    }
-    return *this;
-  }
   void reset();
 
   std::int32_t m_classVersion = 0; /*!< code 90 */
@@ -4087,24 +3611,6 @@ public:
   static constexpr std::uint32_t kMaxEntryCount = 1000000;
 
   DRW_PartialViewingIndex() { reset(); }
-  DRW_PartialViewingIndex(const DRW_PartialViewingIndex& o):
-      DRW_TableEntry(o), m_entryCount(o.m_entryCount),
-      m_hasEntries(o.m_hasEntries), m_entries(o.m_entries),
-      m_pendingEntry(), m_pendingFields(0) {
-    tType = DRW::PARTIALVIEWINGINDEX;
-  }
-  DRW_PartialViewingIndex& operator=(const DRW_PartialViewingIndex& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_entryCount = o.m_entryCount;
-      m_hasEntries = o.m_hasEntries;
-      m_entries = o.m_entries;
-      m_pendingEntry = DRW_PartialViewingIndexEntry{};
-      m_pendingFields = 0;
-      tType = DRW::PARTIALVIEWINGINDEX;
-    }
-    return *this;
-  }
   void reset();
 
   std::uint32_t m_entryCount = 0;
@@ -4272,50 +3778,6 @@ public:
   static constexpr std::int32_t kMaxSectionGeometryEntryCount = 100000;
 
   DRW_Section() { reset(); }
-  DRW_Section(const DRW_Section& o):
-      DRW_TableEntry(o), m_kind(o.m_kind), m_isLive(o.m_isLive),
-      m_sectionCount(o.m_sectionCount), m_sectionHandles(o.m_sectionHandles),
-      m_classVersion(o.m_classVersion), m_sectionType(o.m_sectionType),
-      m_generationOptions(o.m_generationOptions), m_currentType(o.m_currentType),
-      m_typeCount(o.m_typeCount), m_types(o.m_types),
-      m_sourceHandle(o.m_sourceHandle),
-      m_destinationBlockHandle(o.m_destinationBlockHandle),
-      m_destinationFileHandle(o.m_destinationFileHandle),
-      m_destinationFile(o.m_destinationFile), m_dxfInBody(false),
-      m_dxfTypeIndex(-1), m_dxfGeometryIndex(-1), m_settingsInts(),
-      m_rawData(o.m_rawData), m_rawDataBitSize(o.m_rawDataBitSize),
-      m_rawDataValid(o.m_rawDataValid), m_rawDataVersion(o.m_rawDataVersion) {
-    tType = DRW::SECTIONOBJ;
-  }
-  DRW_Section& operator=(const DRW_Section& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_kind = o.m_kind;
-      m_isLive = o.m_isLive;
-      m_sectionCount = o.m_sectionCount;
-      m_sectionHandles = o.m_sectionHandles;
-      m_classVersion = o.m_classVersion;
-      m_sectionType = o.m_sectionType;
-      m_generationOptions = o.m_generationOptions;
-      m_currentType = o.m_currentType;
-      m_typeCount = o.m_typeCount;
-      m_types = o.m_types;
-      m_sourceHandle = o.m_sourceHandle;
-      m_destinationBlockHandle = o.m_destinationBlockHandle;
-      m_destinationFileHandle = o.m_destinationFileHandle;
-      m_destinationFile = o.m_destinationFile;
-      m_dxfInBody = false;
-      m_dxfTypeIndex = -1;
-      m_dxfGeometryIndex = -1;
-      m_settingsInts.clear();
-      m_rawData = o.m_rawData;
-      m_rawDataBitSize = o.m_rawDataBitSize;
-      m_rawDataValid = o.m_rawDataValid;
-      m_rawDataVersion = o.m_rawDataVersion;
-      tType = DRW::SECTIONOBJ;
-    }
-    return *this;
-  }
 
   void reset() {
     const Kind kind = m_kind;
@@ -4544,19 +4006,6 @@ public:
   static constexpr std::int32_t kMaxViewportCount = 10000;
 
   DRW_Layout() { reset(); }
-  DRW_Layout(const DRW_Layout& o): DRW_TableEntry(o), m_dxfSubclass(0) {
-    copyPersistentFields(o);
-    tType = DRW::LAYOUT;
-  }
-  DRW_Layout& operator=(const DRW_Layout& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      copyPersistentFields(o);
-      m_dxfSubclass = 0;
-      tType = DRW::LAYOUT;
-    }
-    return *this;
-  }
   void reset() {
     tType = DRW::LAYOUT;
     // PlotSettings prefix
@@ -4618,62 +4067,6 @@ protected:
   //! (0 = AcDbPlotSettings prefix, 1 = AcDbLayout). Disambiguates the
   //! codes 1/70/76/330 that appear in both subclasses.
   int m_dxfSubclass = 0;
-
-private:
-  void copyPersistentFields(const DRW_Layout& o) {
-    pageSetupName = o.pageSetupName;
-    printerConfig = o.printerConfig;
-    plotLayoutFlags = o.plotLayoutFlags;
-    marginLeft = o.marginLeft;
-    marginBottom = o.marginBottom;
-    marginRight = o.marginRight;
-    marginTop = o.marginTop;
-    paperWidth = o.paperWidth;
-    paperHeight = o.paperHeight;
-    paperSize = o.paperSize;
-    plotOriginX = o.plotOriginX;
-    plotOriginY = o.plotOriginY;
-    paperUnits = o.paperUnits;
-    plotRotation = o.plotRotation;
-    plotType = o.plotType;
-    windowMinX = o.windowMinX;
-    windowMinY = o.windowMinY;
-    windowMaxX = o.windowMaxX;
-    windowMaxY = o.windowMaxY;
-    plotViewName = o.plotViewName;
-    realWorldUnits = o.realWorldUnits;
-    drawingUnits = o.drawingUnits;
-    currentStyleSheet = o.currentStyleSheet;
-    scaleType = o.scaleType;
-    scaleFactor = o.scaleFactor;
-    paperImageOriginX = o.paperImageOriginX;
-    paperImageOriginY = o.paperImageOriginY;
-    shadePlotMode = o.shadePlotMode;
-    shadePlotResLevel = o.shadePlotResLevel;
-    shadePlotCustomDPI = o.shadePlotCustomDPI;
-    layoutFlags = o.layoutFlags;
-    tabOrder = o.tabOrder;
-    ucsOrigin = o.ucsOrigin;
-    limMinX = o.limMinX;
-    limMinY = o.limMinY;
-    limMaxX = o.limMaxX;
-    limMaxY = o.limMaxY;
-    insPoint = o.insPoint;
-    ucsXAxis = o.ucsXAxis;
-    ucsYAxis = o.ucsYAxis;
-    elevation = o.elevation;
-    orthoViewType = o.orthoViewType;
-    extMin = o.extMin;
-    extMax = o.extMax;
-    viewportCount = o.viewportCount;
-    plotViewHandle = o.plotViewHandle;
-    shadePlotHandle = o.shadePlotHandle;
-    paperSpaceBlockRecordHandle = o.paperSpaceBlockRecordHandle;
-    lastActiveViewportHandle = o.lastActiveViewportHandle;
-    baseUcsHandle = o.baseUcsHandle;
-    namedUcsHandle = o.namedUcsHandle;
-    viewportHandles = o.viewportHandles;
-  }
 
 public:
   // PlotSettings prefix per ODA §20.4.84 (the LAYOUT object embeds these
@@ -5151,30 +4544,6 @@ public:
   static constexpr std::uint16_t kDwgClassNum = 526;
 
   DRW_DimensionAssociation() { reset(); }
-  DRW_DimensionAssociation(const DRW_DimensionAssociation& o):
-      DRW_TableEntry(o), m_dimensionHandle(o.m_dimensionHandle),
-      m_associativityFlags(o.m_associativityFlags),
-      m_isTransSpace(o.m_isTransSpace),
-      m_rotatedDimensionType(o.m_rotatedDimensionType),
-      m_osnapRefs(o.m_osnapRefs),
-      m_hasUnrepresentableDetail(o.m_hasUnrepresentableDetail),
-      m_dxfInBody(false) {
-    tType = o.tType;
-  }
-  DRW_DimensionAssociation& operator=(const DRW_DimensionAssociation& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_dimensionHandle = o.m_dimensionHandle;
-      m_associativityFlags = o.m_associativityFlags;
-      m_isTransSpace = o.m_isTransSpace;
-      m_rotatedDimensionType = o.m_rotatedDimensionType;
-      m_osnapRefs = o.m_osnapRefs;
-      m_hasUnrepresentableDetail = o.m_hasUnrepresentableDetail;
-      m_dxfInBody = false;
-      tType = o.tType;
-    }
-    return *this;
-  }
 
   void reset() {
     DRW_TableEntry::reset();
@@ -5246,40 +4615,6 @@ public:
   static constexpr std::size_t kMaxEntries = 100000;
 
   DRW_EvaluationGraph() { tType = DRW::EVALUATIONGRAPH; }
-  DRW_EvaluationGraph(const DRW_EvaluationGraph& o): DRW_TableEntry(o),
-      m_value96(o.m_value96), m_value97(o.m_value97), m_nodes(o.m_nodes),
-      m_edges(o.m_edges), m_dxfInBody(false), m_dxfEdges(false),
-      m_dxfMalformed(false), m_dxfHasValue96(false), m_dxfHasValue97(false),
-      m_dxfNodeHasFlags(false), m_dxfNodeHasNextNodeIndex(false),
-      m_dxfNodeHasExpressionHandle(false), m_dxfEdgeHasValue93(false),
-      m_dxfEdgeHasValue94(false), m_dxfNodeDataCount(0),
-      m_dxfEdgeDataCount(0), m_dxfEdge91Count(0) {
-    tType = o.tType;
-  }
-  DRW_EvaluationGraph& operator=(const DRW_EvaluationGraph& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_value96 = o.m_value96;
-      m_value97 = o.m_value97;
-      m_nodes = o.m_nodes;
-      m_edges = o.m_edges;
-      m_dxfInBody = false;
-      m_dxfEdges = false;
-      m_dxfMalformed = false;
-      m_dxfHasValue96 = false;
-      m_dxfHasValue97 = false;
-      m_dxfNodeHasFlags = false;
-      m_dxfNodeHasNextNodeIndex = false;
-      m_dxfNodeHasExpressionHandle = false;
-      m_dxfEdgeHasValue93 = false;
-      m_dxfEdgeHasValue94 = false;
-      m_dxfNodeDataCount = 0;
-      m_dxfEdgeDataCount = 0;
-      m_dxfEdge91Count = 0;
-      tType = o.tType;
-    }
-    return *this;
-  }
 
 protected:
   bool parseCode(int code, const std::unique_ptr<dxfReader> &reader) override;
@@ -5553,22 +4888,6 @@ public:
       : m_recordName(recordName) {
     tType = DRW::ASSOCIATIVEOBJECT;
   }
-  DRW_AssociativeObject(const DRW_AssociativeObject& o): DRW_TableEntry(o),
-      m_dxfPersistentSubentityBody(false),
-      m_dxfPersistentSubentityClassValueCount(0) {
-    copyPersistentFields(o);
-    tType = DRW::ASSOCIATIVEOBJECT;
-  }
-  DRW_AssociativeObject& operator=(const DRW_AssociativeObject& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      copyPersistentFields(o);
-      m_dxfPersistentSubentityBody = false;
-      m_dxfPersistentSubentityClassValueCount = 0;
-      tType = DRW::ASSOCIATIVEOBJECT;
-    }
-    return *this;
-  }
 
 protected:
   bool parseCode(int code, const std::unique_ptr<dxfReader> &reader) override;
@@ -5617,43 +4936,6 @@ public:
   std::vector<DRW_AssociativePrefixStatus> m_prefixStatuses;
 
 private:
-  void copyPersistentFields(const DRW_AssociativeObject& o) {
-    m_recordName = o.m_recordName;
-    m_classVersion = o.m_classVersion;
-    m_geometryStatus = o.m_geometryStatus;
-    m_owningNetworkHandle = o.m_owningNetworkHandle;
-    m_actionBodyHandle = o.m_actionBodyHandle;
-    m_actionIndex = o.m_actionIndex;
-    m_maxDependencyIndex = o.m_maxDependencyIndex;
-    m_dependencies = o.m_dependencies;
-    m_actions = o.m_actions;
-    m_ownedParams = o.m_ownedParams;
-    m_ownedActions = o.m_ownedActions;
-    m_persistentSubentityCount = o.m_persistentSubentityCount;
-    m_persistentSubentityHandles = o.m_persistentSubentityHandles;
-    m_persistentUnknown0 = o.m_persistentUnknown0;
-    m_persistentUnknown2 = o.m_persistentUnknown2;
-    m_persistentAssocStepCount = o.m_persistentAssocStepCount;
-    m_persistentAssocSubentityCount = o.m_persistentAssocSubentityCount;
-    m_persistentSteps = o.m_persistentSteps;
-    m_persistentSubentityIds = o.m_persistentSubentityIds;
-    m_valueParamCount = o.m_valueParamCount;
-    m_ownedParamPrefixCount = o.m_ownedParamPrefixCount;
-    m_valueParamsParsed = o.m_valueParamsParsed;
-    m_actionParamPrefixParsed = o.m_actionParamPrefixParsed;
-    m_singleDependencyActionParamParsed = o.m_singleDependencyActionParamParsed;
-    m_compoundActionParamParsed = o.m_compoundActionParamParsed;
-    m_dependencyHandle = o.m_dependencyHandle;
-    m_readDependencyHandle = o.m_readDependencyHandle;
-    m_writeDependencyHandle = o.m_writeDependencyHandle;
-    m_rNodeHandle = o.m_rNodeHandle;
-    m_dNodeHandle = o.m_dNodeHandle;
-    m_status = o.m_status;
-    m_osnapMode = o.m_osnapMode;
-    m_parameter = o.m_parameter;
-    m_point = o.m_point;
-    m_prefixStatuses = o.m_prefixStatuses;
-  }
   bool m_dxfPersistentSubentityBody = false;
   std::uint32_t m_dxfPersistentSubentityClassValueCount = 0;
 };
@@ -5673,42 +4955,7 @@ protected:
                 std::uint32_t bs = 0) override;
 
 public:
-  //! Bounded, typed representation of the AcDbEvalExpr prefix used by the
-  //! observed ACSH history classes. A prefix is writable only when complete.
-  struct EvalExprPrefix {
-    std::int32_t m_unknown = 0;
-    std::int32_t m_value98 = 0;
-    std::int32_t m_value99 = 0;
-    std::int16_t m_valueCode = 0;
-    bool m_hasEvaluatedValue = false;
-    double m_doubleValue = 0.0;
-    DRW_Coord m_pointValue;
-    UTF8STRING m_textValue;
-    std::int32_t m_longValue = 0;
-    std::uint32_t m_handleValue = 0;
-    std::int16_t m_shortValue = 0;
-    std::int32_t m_id = 0;
-    bool m_complete = false;
-  };
-
-  //! Bounded, typed representation of the common AcDbShHistoryNode prefix.
-  struct HistoryNodePrefix {
-    std::int32_t m_major = 0;
-    std::int32_t m_minor = 0;
-    std::array<double, 16> m_transform{};
-    std::uint32_t m_colorIndex = 0;
-    std::int32_t m_rgbColor = -1;
-    bool m_hasRgbColor = false;
-    UTF8STRING m_colorName;
-    UTF8STRING m_colorBookName;
-    std::int32_t m_nodeValue = 0;
-    std::uint32_t m_handle = 0;
-    bool m_complete = false;
-  };
-
   UTF8STRING m_recordName;
-  EvalExprPrefix m_evalExprPrefix;
-  HistoryNodePrefix m_historyNodePrefix;
   std::uint32_t m_major = 0;
   std::uint32_t m_minor = 0;
   std::uint32_t m_ownerHandle = 0;
@@ -5757,25 +5004,6 @@ public:
   // --- ACSH_LOFT_CLASS body (AcDbShLoft) ---
   std::uint32_t m_numCrossSections = 0; //!< BL num_crosssects
   std::uint32_t m_numGuides = 0;        //!< BL num_guides
-
-  //! Exact DXF projection fields observed in AcDbShSweepBase for
-  //! ACSH_EXTRUSION_CLASS. This is a capture-only subset: it does not qualify
-  //! the DWG body layout or make the history object writable.
-  struct ExtrusionDxfProjection {
-    std::array<double, 16> m_sweepEntityTransform{};
-    std::array<double, 16> m_pathEntityTransform{};
-    std::int32_t m_alignOption = 0;
-    std::int32_t m_miterOption = 0;
-    bool m_isSolid = false;
-    bool m_hasAlignStart = false;
-    bool m_bank = false;
-    bool m_basePointSet = false;
-    bool m_sweepEntityTransformComputed = false;
-    bool m_pathEntityTransformComputed = false;
-    DRW_Coord m_point;
-    bool m_transformAndOptionFieldsComplete = false;
-  };
-  ExtrusionDxfProjection m_extrusionDxfProjection;
 
   std::vector<DRW_AssociativePrefixStatus> m_prefixStatuses;
 };
@@ -5873,8 +5101,6 @@ public:
   std::uint32_t m_minor = 0;    /*!< BL evalexpr.minor (DXF 99) */
   std::int16_t m_valueCode =
       0; /*!< BSd evalexpr.value_code (DXF 70; -9999 = none) */
-  double m_valueDouble = 0.0; /*!< selector-40 EvalExpr payload (DXF 140) */
-  bool m_hasValueDouble = false;
   std::uint32_t m_valueHandle = 0; /*!< handle value when m_valueCode == 91 */
   std::uint32_t m_nodeId = 0;      /*!< BL evalexpr.nodeid (DXF 90) */
 
@@ -6126,8 +5352,7 @@ public:
   UTF8STRING m_dependencyName;
   std::int32_t m_classVersion = 0;
 
-  //! True only when a full validation class (GripLocationComponent / Grip /
-  //! PointParameter /
+  //! True only when a full validation class (PointParameter /
   //! BasePointParameter / LookupParameter / FlipParameter /
   //! RotationParameter / LinearParameter / PolarParameter /
   //! AlignmentParameter / XYParameter / constraint parameters /
@@ -6155,26 +5380,6 @@ class DRW_DetailViewStyle : public DRW_TableEntry {
   SETOBJFRIENDS
 public:
   DRW_DetailViewStyle() { reset(); }
-  DRW_DetailViewStyle(const DRW_DetailViewStyle& o): DRW_TableEntry(o),
-      m_dxfSubclass(), m_dxfGroup(-1), m_dxfHandleCount(0),
-      m_dxfColorCount(0), m_dxfDoubleCount(0), m_dxfLongCount(0) {
-    copyPersistentFields(o);
-    tType = DRW::DETAILVIEWSTYLE;
-  }
-  DRW_DetailViewStyle& operator=(const DRW_DetailViewStyle& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      copyPersistentFields(o);
-      m_dxfSubclass.clear();
-      m_dxfGroup = -1;
-      m_dxfHandleCount = 0;
-      m_dxfColorCount = 0;
-      m_dxfDoubleCount = 0;
-      m_dxfLongCount = 0;
-      tType = DRW::DETAILVIEWSTYLE;
-    }
-    return *this;
-  }
   void reset();
 
 protected:
@@ -6214,37 +5419,6 @@ public:
   std::uint8_t m_modelEdge = 0;
 
 private:
-  void copyPersistentFields(const DRW_DetailViewStyle& o) {
-    m_modelDoc = o.m_modelDoc;
-    m_classVersion = o.m_classVersion;
-    m_flags = o.m_flags;
-    m_identifierStyleHandle = o.m_identifierStyleHandle;
-    m_identifierColor = o.m_identifierColor;
-    m_identifierHeight = o.m_identifierHeight;
-    m_identifierExcludeCharacters = o.m_identifierExcludeCharacters;
-    m_identifierOffset = o.m_identifierOffset;
-    m_identifierPlacement = o.m_identifierPlacement;
-    m_arrowSymbolHandle = o.m_arrowSymbolHandle;
-    m_arrowSymbolColor = o.m_arrowSymbolColor;
-    m_arrowSymbolSize = o.m_arrowSymbolSize;
-    m_boundaryLineTypeHandle = o.m_boundaryLineTypeHandle;
-    m_boundaryLineWeight = o.m_boundaryLineWeight;
-    m_boundaryLineColor = o.m_boundaryLineColor;
-    m_viewLabelTextStyleHandle = o.m_viewLabelTextStyleHandle;
-    m_viewLabelTextColor = o.m_viewLabelTextColor;
-    m_viewLabelTextHeight = o.m_viewLabelTextHeight;
-    m_viewLabelAttachment = o.m_viewLabelAttachment;
-    m_viewLabelOffset = o.m_viewLabelOffset;
-    m_viewLabelAlignment = o.m_viewLabelAlignment;
-    m_viewLabelPattern = o.m_viewLabelPattern;
-    m_connectionLineTypeHandle = o.m_connectionLineTypeHandle;
-    m_connectionLineWeight = o.m_connectionLineWeight;
-    m_connectionLineColor = o.m_connectionLineColor;
-    m_borderLineTypeHandle = o.m_borderLineTypeHandle;
-    m_borderLineWeight = o.m_borderLineWeight;
-    m_borderLineColor = o.m_borderLineColor;
-    m_modelEdge = o.m_modelEdge;
-  }
   UTF8STRING m_dxfSubclass;
   int m_dxfGroup = -1;
   int m_dxfHandleCount = 0;
@@ -6258,29 +5432,6 @@ class DRW_SectionViewStyle : public DRW_TableEntry {
   SETOBJFRIENDS
 public:
   DRW_SectionViewStyle() { reset(); }
-  DRW_SectionViewStyle(const DRW_SectionViewStyle& o): DRW_TableEntry(o),
-      m_dxfSubclass(), m_dxfGroup(-1), m_dxfHandleCount(0),
-      m_dxfColorCount(0), m_dxfDoubleCount(0), m_dxfLongCount(0),
-      m_dxfBoolCount(0), m_dxfExpectedHatchAngles(0) {
-    copyPersistentFields(o);
-    tType = DRW::SECTIONVIEWSTYLE;
-  }
-  DRW_SectionViewStyle& operator=(const DRW_SectionViewStyle& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      copyPersistentFields(o);
-      m_dxfSubclass.clear();
-      m_dxfGroup = -1;
-      m_dxfHandleCount = 0;
-      m_dxfColorCount = 0;
-      m_dxfDoubleCount = 0;
-      m_dxfLongCount = 0;
-      m_dxfBoolCount = 0;
-      m_dxfExpectedHatchAngles = 0;
-      tType = DRW::SECTIONVIEWSTYLE;
-    }
-    return *this;
-  }
   void reset();
 
 protected:
@@ -6330,47 +5481,6 @@ public:
   std::vector<double> m_hatchAngles;
 
 private:
-  void copyPersistentFields(const DRW_SectionViewStyle& o) {
-    m_modelDoc = o.m_modelDoc;
-    m_classVersion = o.m_classVersion;
-    m_flags = o.m_flags;
-    m_identifierStyleHandle = o.m_identifierStyleHandle;
-    m_identifierColor = o.m_identifierColor;
-    m_identifierHeight = o.m_identifierHeight;
-    m_arrowStartSymbolHandle = o.m_arrowStartSymbolHandle;
-    m_arrowEndSymbolHandle = o.m_arrowEndSymbolHandle;
-    m_arrowSymbolColor = o.m_arrowSymbolColor;
-    m_arrowSymbolSize = o.m_arrowSymbolSize;
-    m_identifierExcludeCharacters = o.m_identifierExcludeCharacters;
-    m_identifierPosition = o.m_identifierPosition;
-    m_identifierOffset = o.m_identifierOffset;
-    m_arrowPosition = o.m_arrowPosition;
-    m_arrowSymbolExtensionLength = o.m_arrowSymbolExtensionLength;
-    m_planeLineTypeHandle = o.m_planeLineTypeHandle;
-    m_planeLineWeight = o.m_planeLineWeight;
-    m_planeLineColor = o.m_planeLineColor;
-    m_bendLineTypeHandle = o.m_bendLineTypeHandle;
-    m_bendLineWeight = o.m_bendLineWeight;
-    m_bendLineColor = o.m_bendLineColor;
-    m_bendLineLength = o.m_bendLineLength;
-    m_endLineOvershoot = o.m_endLineOvershoot;
-    m_endLineLength = o.m_endLineLength;
-    m_viewLabelTextStyleHandle = o.m_viewLabelTextStyleHandle;
-    m_viewLabelTextColor = o.m_viewLabelTextColor;
-    m_viewLabelTextHeight = o.m_viewLabelTextHeight;
-    m_viewLabelAttachment = o.m_viewLabelAttachment;
-    m_viewLabelOffset = o.m_viewLabelOffset;
-    m_viewLabelAlignment = o.m_viewLabelAlignment;
-    m_viewLabelPattern = o.m_viewLabelPattern;
-    m_hatchColor = o.m_hatchColor;
-    m_hatchBackgroundColor = o.m_hatchBackgroundColor;
-    m_hatchPattern = o.m_hatchPattern;
-    m_hatchScale = o.m_hatchScale;
-    m_hatchTransparency = o.m_hatchTransparency;
-    m_unknownB1 = o.m_unknownB1;
-    m_unknownB2 = o.m_unknownB2;
-    m_hatchAngles = o.m_hatchAngles;
-  }
   UTF8STRING m_dxfSubclass;
   int m_dxfGroup = -1;
   int m_dxfHandleCount = 0;
@@ -6386,21 +5496,6 @@ class DRW_BreakData : public DRW_TableEntry {
   SETOBJFRIENDS
 public:
   DRW_BreakData() { reset(); }
-  DRW_BreakData(const DRW_BreakData& o): DRW_TableEntry(o),
-      m_pointRefHandles(o.m_pointRefHandles),
-      m_dimensionHandle(o.m_dimensionHandle), m_dxfInBreakData(false) {
-    tType = DRW::BREAKDATA;
-  }
-  DRW_BreakData& operator=(const DRW_BreakData& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      m_pointRefHandles = o.m_pointRefHandles;
-      m_dimensionHandle = o.m_dimensionHandle;
-      m_dxfInBreakData = false;
-      tType = DRW::BREAKDATA;
-    }
-    return *this;
-  }
   void reset();
 
 protected:
@@ -6569,21 +5664,6 @@ public:
   static constexpr std::uint16_t kDwgType = 1307;
 
   DRW_Index() { reset(); }
-  DRW_Index(const DRW_Index& o): DRW_TableEntry(o),
-      timestamp1(o.timestamp1), timestamp2(o.timestamp2),
-      m_dxfTimestampSeen(false) {
-    tType = o.tType;
-  }
-  DRW_Index& operator=(const DRW_Index& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      timestamp1 = o.timestamp1;
-      timestamp2 = o.timestamp2;
-      m_dxfTimestampSeen = false;
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset() {
     tType = DRW::INDEX;
     timestamp1 = 0;
@@ -6617,21 +5697,6 @@ public:
   static constexpr std::size_t kMaxObjectIds = 100000;
 
   DRW_IDBuffer() { reset(); }
-  DRW_IDBuffer(const DRW_IDBuffer& o): DRW_TableEntry(o),
-      classVersion(o.classVersion), objIds(o.objIds),
-      m_dxfBodySeen(false) {
-    tType = o.tType;
-  }
-  DRW_IDBuffer& operator=(const DRW_IDBuffer& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      classVersion = o.classVersion;
-      objIds = o.objIds;
-      m_dxfBodySeen = false;
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset() {
     tType = DRW::IDBUFFER;
     classVersion = 0;
@@ -6675,27 +5740,6 @@ public:
   static constexpr std::size_t kMaxEntries = 100000;
 
   DRW_LayerIndex() { reset(); }
-  DRW_LayerIndex(const DRW_LayerIndex& o): DRW_TableEntry(o),
-      timestamp1(o.timestamp1), timestamp2(o.timestamp2),
-      entries(o.entries), m_dxfTimestampSeen(false),
-      m_dxfPendingEntry(false), m_dxfPendingIndex(0),
-      m_dxfPendingName() {
-    tType = o.tType;
-  }
-  DRW_LayerIndex& operator=(const DRW_LayerIndex& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      timestamp1 = o.timestamp1;
-      timestamp2 = o.timestamp2;
-      entries = o.entries;
-      m_dxfTimestampSeen = false;
-      m_dxfPendingEntry = false;
-      m_dxfPendingIndex = 0;
-      m_dxfPendingName.clear();
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset() {
     tType = DRW::LAYERINDEX;
     timestamp1 = 0;
@@ -6742,27 +5786,6 @@ public:
   static constexpr std::uint16_t kDwgClassNum = 511;
 
   DRW_SpatialIndex() { reset(); }
-  DRW_SpatialIndex(const DRW_SpatialIndex& o): DRW_TableEntry(o),
-      timestamp1(o.timestamp1), timestamp2(o.timestamp2),
-      m_rawData(o.m_rawData), m_rawDataBitSize(o.m_rawDataBitSize),
-      m_rawDataValid(o.m_rawDataValid), m_rawDataVersion(o.m_rawDataVersion),
-      m_dxfTimestampSeen(false) {
-    tType = o.tType;
-  }
-  DRW_SpatialIndex& operator=(const DRW_SpatialIndex& o) {
-    if (this != &o) {
-      DRW_TableEntry::operator=(o);
-      timestamp1 = o.timestamp1;
-      timestamp2 = o.timestamp2;
-      m_rawData = o.m_rawData;
-      m_rawDataBitSize = o.m_rawDataBitSize;
-      m_rawDataValid = o.m_rawDataValid;
-      m_rawDataVersion = o.m_rawDataVersion;
-      m_dxfTimestampSeen = false;
-      tType = o.tType;
-    }
-    return *this;
-  }
   void reset() {
     tType = DRW::SPATIALINDEX;
     timestamp1 = 0;
@@ -6825,14 +5848,6 @@ public:
    * writeEntity (writePolyline/writeInsert reuse ent->handle) keeps the
    * first-seen real source; stale minted-range keys are never queried. */
   std::map<std::uint32_t, std::uint32_t> sourceHandleToMintedMap;
-  /*!< DXF write: source modeler-entity handle -> minted code-5 handle.
-   * Used only to retarget the known ACDSDATA ASM_Data owner key when opaque
-   * sections are replayed after entity handles have been allocated. */
-  std::map<std::uint32_t, std::uint32_t>
-      modelerSourceHandleToMintedMap;
-  /*!< Source entity handles emitted during the current DXF write. Used to
-   * reject an ACDSDATA modeler key that is duplicated by any written entity. */
-  std::set<std::uint32_t> writtenSourceEntityHandles;
   /*!< DXF write: source handles seen on more than one entity. Such a handle
    * cannot identify a GROUP member or other deferred reference, so it is
    * deliberately absent from sourceHandleToMintedMap. */

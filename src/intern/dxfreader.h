@@ -13,12 +13,9 @@
 #ifndef DXFREADER_H
 #define DXFREADER_H
 
-#include <cstddef>
 #include <cstdint>
 #include <unordered_set>
 
-#include "dxfcode.h"
-#include "dxfparserlimits.h"
 #include "drw_textcodec.h"
 
 class dxfReader {
@@ -41,34 +38,7 @@ public:
     virtual ~dxfReader() = default;
     bool readRec(int *code);
 
-    /// Bound the aggregate number of physical records consumed by this
-    /// reader. The budget is reset by constructing a reader for each public
-    /// operation; zero rejects the first record. This is a resource ceiling,
-    /// not a DXF semantic limit.
-    void setRecordBudget(std::size_t budget) noexcept {
-        m_recordBudget = budget;
-    }
-    std::size_t recordCount() const noexcept { return m_recordCount; }
-    bool recordBudgetExceeded() const noexcept {
-        return m_recordBudgetExceeded;
-    }
-
-    // EED/XDATA text values (1000-1003) use the drawing's active source
-    // code-page just like ordinary text strings. Keep code 1004 binary chunks
-    // and code 1005 handles in their canonical raw spelling. The current
-    // group code is latched by readRec(), so every typed parseCode path gets
-    // the same conversion without duplicating it in each entity/table.
-    std::string getString() {
-        // Group 430 is the common-entity color-book name. It is a semantic
-        // model string, unlike the raw handles/application markers handled by
-        // the other getString() callers. Decode it only while a typed entity
-        // parser has enabled semantic mode; raw DXF carriers must retain the
-        // source spelling for lossless replay.
-        if ((m_decodeSemanticStrings && m_currentCode == 430)
-            || (m_currentCode >= 1000 && m_currentCode <= 1003))
-            return decoder.toUtf8(strData);
-        return strData;
-    }
+    std::string getString() {return strData;}
     const std::string& getRawValue() const { return rawData; }
     // Convert a validated hexadecimal handle string representable by the
     // legacy 32-bit object model. Typed records must use this form.
@@ -80,19 +50,17 @@ public:
     // Admit one code-5 self handle for this read session. References use
     // other group codes and are intentionally not registered here.
     bool registerSelfHandle();
-    // When readRec() rejects an otherwise decoded handle/reference lexeme,
-    // expose the group code so a façade can retain the legacy stage result
-    // while adding structured context to its operation diagnostic.
-    int lastInvalidHandleCode() const { return m_lastInvalidHandleCode; }
     void setAllowWideHandleLexemes(bool allow) {
         m_allowWideHandleLexemes = allow;
     }
     bool allowsWideHandleLexemes() const {
         return m_allowWideHandleLexemes;
     }
-    // Some legacy DIMSTYLE records use 340 for a text-style name and leave
-    // subsequent handle slots empty; accept that scoped spelling.
-    void setAllowDimstyleNames(bool allow) { m_allowDimstyleNames = allow; }
+    // DXF written by libdxfrw 0.5 holds the text style name in DIMSTYLE 340
+    // and leaves 341 empty, where handles belong.
+    void setAllowDimstyleNames(bool allow) {
+        m_allowDimstyleNames = allow;
+    }
     std::string toUtf8String(std::string t) {return decoder.toUtf8(t);}
     std::string getUtf8String() {return decoder.toUtf8(strData);}
     double getDouble() {return doubleData;}
@@ -102,22 +70,13 @@ public:
     int getVersion(){return decoder.getVersion();}
     void setVersion(const std::string &v, bool dxfFormat){decoder.setVersion(v, dxfFormat);}
     void setCodePage(const std::string &c){decoder.setCodePage(c, true);}
+    void setDxfTextEncoding(DRW::DxfTextEncoding encoding) noexcept {
+        decoder.setDxfTextEncoding(encoding);
+    }
     std::string getCodePage(){ return decoder.getCodePage();}
     DRW::Version getSourceVersion() const { return decoder.getSourceVersion(); }
     bool hasSourceVersion() const { return decoder.hasSourceVersion(); }
-    void setSemanticStringMode(bool enabled) noexcept {
-        m_decodeSemanticStrings = enabled;
-    }
     void setIgnoreComments(const bool bValue) {m_bIgnoreComments = bValue;}
-    /// Select an explicit classifier profile for compatibility probes. The
-    /// standalone-safe profile is the default; production callers must not
-    /// silently opt into the pinned LibreCAD legacy widths.
-    void setClassifierProfile(DxfClassifierProfile profile) {
-        m_classifierProfile = profile;
-    }
-    DxfClassifierProfile classifierProfile() const {
-        return m_classifierProfile;
-    }
 
 protected:
     virtual bool readCode(int *code) = 0; //return true if successful (not EOF)
@@ -143,19 +102,11 @@ protected:
 private:
     DRW_TextCodec decoder;
     bool m_bIgnoreComments {false};
-    DxfClassifierProfile m_classifierProfile {
-        DxfClassifierProfile::StandaloneSafe};
     bool m_allowWideHandleLexemes {false};
     bool m_allowDimstyleNames {false};
-    bool m_decodeSemanticStrings {false};
     std::unordered_set<std::uint64_t> m_selfHandles;
     std::uint64_t m_currentSelfHandle {0};
     bool m_currentSelfHandleRegistered {false};
-    int m_lastInvalidHandleCode {0};
-    std::size_t m_recordBudget {DRW::kDefaultDxfReadRecordBudget};
-    std::size_t m_recordCount {0};
-    bool m_recordBudgetExceeded {false};
-    int m_currentCode {0};
 };
 
 class dxfReaderBinary : public dxfReader {

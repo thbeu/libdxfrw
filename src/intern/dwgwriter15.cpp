@@ -444,24 +444,25 @@ size_t dwgWriter15::beginSentinelSection(const std::uint8_t (&beginSentinel)[16]
 
 void dwgWriter15::endSentinelSection(size_t sectionStart, size_t sizeOffset,
                                      const std::uint8_t (&endSentinel)[16],
-                                     size_t unknownTailBytes) {
+                                     size_t unknownTailBytes,
+                                     size_t excludedSizeBytes) {
     // Bit-packed bodies (HEADER vars, CLASSES, etc.) typically leave the
     // cursor mid-byte.  Pad to the next byte boundary so the END sentinel
     // lands aligned and the recorded payload size is in whole bytes.
     m_buf.alignToByte();
 
-    // Patch the payload size: bytes between (sizeOffset + 4) and current cursor.
+    // The R2013+ high-size word is covered by the CRC, but not by the low size.
     std::uint32_t payloadSize =
-        static_cast<std::uint32_t>(m_buf.size()) - static_cast<std::uint32_t>(sizeOffset + 4);
+        static_cast<std::uint32_t>(m_buf.size() - sizeOffset - 4 - excludedSizeBytes);
     m_buf.patchRawLong32(sizeOffset, payloadSize);
 
     // CRC covers RL-size + data only — spec §9: "covers the stepper and the
     // data"; sectionStart+16 skips the 16-byte beginning sentinel.
     std::uint16_t crc = m_buf.crc16(0xC0C1, sectionStart + 16, m_buf.size());
     m_buf.putRawShort16(crc);        // CRC BEFORE end sentinel
+    m_buf.putBytes(endSentinel, 16); // end sentinel AFTER CRC
     for (size_t i = 0; i < unknownTailBytes; ++i)
         m_buf.putRawChar8(0);
-    m_buf.putBytes(endSentinel, 16); // end sentinel AFTER CRC
 }
 
 void dwgWriter15::initHeaderControlHandles() {
@@ -481,6 +482,27 @@ void dwgWriter15::initHeaderControlHandles() {
     if (m_version < DRW::AC1018)
         fillIfZero(m_header->vpEntHeaderCtrl,
                    reservedHandle::VPORT_ENTITY_HEADER_CONTROL);
+
+    // CLAYER: the current layer by handle. Layer handles are minted as the
+    // layers are added, after the HEADER is written, so the layer $CLAYER
+    // names gets its handle now. A handle read from another file means nothing
+    // here: always set it.
+    if (m_currentLayerHandle == 0) {
+        auto var = m_header->vars.find("$CLAYER");
+        if (var == m_header->vars.end())
+            var = m_header->vars.find("CLAYER");
+        if (var != m_header->vars.end() && var->second != nullptr
+            && var->second->type() == DRW_Variant::STRING) {
+            const std::string name = *var->second->content.s;
+            const std::string upper = toUpperCase(name);
+            if (!upper.empty() && upper != "0") {
+                m_currentLayerName = name;
+                m_currentLayerHandle = m_handles.next();
+            }
+        }
+    }
+    m_header->clayerHandle = m_currentLayerHandle != 0 ? m_currentLayerHandle
+                                                       : DRW::DwgLayer0Handle;
 }
 
 bool dwgWriter15::writeDwgHeader() {
@@ -583,10 +605,7 @@ bool dwgWriter15::emitControlObject(
         body.putBit(0);   // stringBit = 0: no strings in control objects (R2007+)
     }
     dwgBufferW *hdlBuf = &body;
-    const bool useControlHandleScratch =
-        (m_version > DRW::AC1014 && m_version < DRW::AC1021) ||
-        m_version > DRW::AC1021;
-    if (useControlHandleScratch) {
+    if (m_version > DRW::AC1014) {
         m_objectHandles.reset();
         hdlBuf = &m_objectHandles;
     }
@@ -628,10 +647,7 @@ bool dwgWriter15::emitControlObject(
     if (m_version > DRW::AC1018)
         body.putBit(0);
     dwgBufferW *hdlBuf = &body;
-    const bool useControlHandleScratch =
-        (m_version > DRW::AC1014 && m_version < DRW::AC1021) ||
-        m_version > DRW::AC1021;
-    if (useControlHandleScratch) {
+    if (m_version > DRW::AC1014) {
         m_objectHandles.reset();
         hdlBuf = &m_objectHandles;
     }
@@ -856,6 +872,11 @@ void dwgWriter15::rollbackCompoundWrite(
     dwgWriter::rollbackCompoundWrite(checkpoint);
     if (checkpoint.objectMapSize <= m_objectMap.size())
         m_objectMap.resize(checkpoint.objectMapSize);
+    m_entityLinkPatches.erase(
+        std::remove_if(m_entityLinkPatches.begin(), m_entityLinkPatches.end(),
+                       [&checkpoint](const EntityLinkPatch& patch) {
+                           return patch.frameStart >= checkpoint.bufferSize;
+                       }), m_entityLinkPatches.end());
     if (checkpoint.modelSpaceEntityCount <= m_modelSpaceEntityHandles.size())
         m_modelSpaceEntityHandles.resize(checkpoint.modelSpaceEntityCount);
     if (checkpoint.paperSpaceEntityCount <= m_paperSpaceEntityHandles.size())
@@ -956,23 +977,6 @@ bool dwgWriter15::emitDeferredBlockControl() {
     };
 
     if (m_version <= DRW::AC1015) {
-        // Optional custom entities are valid in the legacy object map but may
-        // carry preserved high handles; do not let those frames make the
-        // mandatory built-in entity chain appear non-contiguous. Keep this
-        // allowlist narrow: only typed entities whose class definitions are
-        // already present in the writer manifest may use it.
-        const auto isLegacyOptionalCustomEntity = [this](std::uint32_t handle) {
-            const auto owner = m_dwgClassInstanceHandleOwners.find(handle);
-            if (owner == m_dwgClassInstanceHandleOwners.end())
-                return false;
-            const DwgClassDefinition* definition =
-                findDwgClassDefinition(owner->second);
-            return definition != nullptr
-                && (definition->m_className == "AcDbRText"
-                    || definition->m_className == "AcDbArcAlignedText"
-                    || definition->m_className == "AcDbHelix"
-                    || definition->m_className == "AcDbCamera");
-        };
         const auto isContiguousChain = [](const std::vector<std::uint32_t>& handles) {
             for (std::size_t index = 1; index < handles.size(); ++index) {
                 if (handles[index - 1] == std::numeric_limits<std::uint32_t>::max()
@@ -983,16 +987,6 @@ bool dwgWriter15::emitDeferredBlockControl() {
         };
         std::vector<std::uint32_t> modelSpaceEntityHandles = m_modelSpaceEntityHandles;
         std::vector<std::uint32_t> paperSpaceEntityHandles = m_paperSpaceEntityHandles;
-        modelSpaceEntityHandles.erase(
-            std::remove_if(modelSpaceEntityHandles.begin(),
-                           modelSpaceEntityHandles.end(),
-                           isLegacyOptionalCustomEntity),
-            modelSpaceEntityHandles.end());
-        paperSpaceEntityHandles.erase(
-            std::remove_if(paperSpaceEntityHandles.begin(),
-                           paperSpaceEntityHandles.end(),
-                           isLegacyOptionalCustomEntity),
-            paperSpaceEntityHandles.end());
         std::sort(modelSpaceEntityHandles.begin(), modelSpaceEntityHandles.end());
         std::sort(paperSpaceEntityHandles.begin(), paperSpaceEntityHandles.end());
         if (!isContiguousChain(modelSpaceEntityHandles)
@@ -1000,10 +994,6 @@ bool dwgWriter15::emitDeferredBlockControl() {
             return fail();
         for (const PendingUserBlock& block : m_userBlocks) {
             std::vector<std::uint32_t> entityHandles = block.entityHandles;
-            entityHandles.erase(
-                std::remove_if(entityHandles.begin(), entityHandles.end(),
-                               isLegacyOptionalCustomEntity),
-                entityHandles.end());
             std::sort(entityHandles.begin(), entityHandles.end());
             if (!isContiguousChain(entityHandles))
                 return fail();
@@ -1107,7 +1097,7 @@ bool dwgWriter15::emitDeferredBlockControl() {
         body.putBit(0);   // stringBit = 0 (R2007+)
     }
     dwgBufferW *hdlBuf = &body;
-    if (m_version > DRW::AC1021) {
+    if (m_version > DRW::AC1014) {
         m_objectHandles.reset();
         hdlBuf = &m_objectHandles;
     }
@@ -1123,6 +1113,8 @@ bool dwgWriter15::emitDeferredBlockControl() {
     finishObject();
     if (objectWriteFailed())
         return fail();
+    if (!finalizeEntityLinks())
+        return fail();
     m_blockControlEmitted = true;
     m_dwgBlockStructureComplete = true;
     return true;
@@ -1135,6 +1127,10 @@ bool dwgWriter15::emitBlockEntity(std::uint32_t handle,
     bk.layerH.ref = DRW::DwgLayer0Handle;
     bk.color = 256;  // BYLAYER
     bk.name = name;
+    bk.space = handle == reservedHandle::BLOCK_PAPER_ENTITY
+            || handle == reservedHandle::BLOCK_PAPER_END
+        ? DRW::PaperSpace : DRW::ModelSpace;
+    bk.m_dwgWriteExplicitLinks = m_version == DRW::AC1015;
     bk.setIsEnd(isEnd);
     dwgBufferW& body = beginObject(handle);
     if (m_version > DRW::AC1018) {
@@ -1243,8 +1239,16 @@ bool dwgWriter15::emitBlockRecord(std::uint32_t handle,
     hdlBuf->putHandle(makeHardPointer(0));                            // NullH
     hdlBuf->putHandle(makeHardOwner(blockHandle));                    // BLOCK entity
     if (m_version <= DRW::AC1015) {
-        const std::uint32_t first = entityHandles.empty() ? 0 : entityHandles.front();
-        const std::uint32_t last = entityHandles.empty() ? 0 : entityHandles.back();
+        const auto topLevel = [this](std::uint32_t handle) {
+            const auto patch = std::find_if(
+                m_entityLinkPatches.cbegin(), m_entityLinkPatches.cend(),
+                [handle](const EntityLinkPatch& entry) { return entry.handle == handle; });
+            return patch == m_entityLinkPatches.cend() || patch->compoundOwner == 0;
+        };
+        const auto firstIt = std::find_if(entityHandles.cbegin(), entityHandles.cend(), topLevel);
+        const auto lastIt = std::find_if(entityHandles.crbegin(), entityHandles.crend(), topLevel);
+        const std::uint32_t first = firstIt == entityHandles.cend() ? 0 : *firstIt;
+        const std::uint32_t last = lastIt == entityHandles.crend() ? 0 : *lastIt;
         hdlBuf->putHandle(makeSoftPointer(first));
         hdlBuf->putHandle(makeSoftPointer(last));
     } else {
@@ -1326,13 +1330,17 @@ bool prepareDwgEedRefs(
     DRW::Version version, const ExtData& extData,
     const DRW_WritingContext& context,
     std::vector<DRW_Entity::PendingHandleRef>& appIdRefs,
-    std::vector<DRW_Entity::PendingHandleRef>& layerRefs) {
+    std::vector<DRW_Entity::PendingHandleRef>& layerRefs,
+    std::size_t& applicationsLeftOut) {
     appIdRefs.clear();
     layerRefs.clear();
+    applicationsLeftOut = 0;
     if (extData.empty())
         return true;
 
     bool haveAppId = false;
+    // The layer references of the current application start here.
+    std::size_t applicationLayerRefs = 0;
     try {
         for (std::size_t index = 0; index < extData.size(); ++index) {
             const auto& value = extData[index];
@@ -1348,12 +1356,15 @@ bool prepareDwgEedRefs(
                 if (appId == context.appidMap.end())
                     return false;
                 appIdRefs.push_back({index, appId->second});
+                applicationLayerRefs = layerRefs.size();
                 haveAppId = true;
             } else if (value->code() == 1003) {
                 if (!haveAppId || value->type() != DRW_Variant::STRING
                     || value->content.s == nullptr || value->content.s->empty()) {
                     return false;
                 }
+                if (appIdRefs.back().leftOut)
+                    continue;
                 if (value->canReplayDwgRawLayerReference(version)) {
                     layerRefs.push_back(
                         {index, 0, value->rawDwgLayerReference(), true});
@@ -1361,8 +1372,14 @@ bool prepareDwgEedRefs(
                 }
                 const auto layer = context.layerMap.find(
                     toUpperCase(*value->content.s));
-                if (layer == context.layerMap.end())
-                    return false;
+                if (layer == context.layerMap.end()) {
+                    // Omit the whole application group: removing one item
+                    // would change the application's data layout.
+                    appIdRefs.back().leftOut = true;
+                    layerRefs.resize(applicationLayerRefs);
+                    ++applicationsLeftOut;
+                    continue;
+                }
                 layerRefs.push_back({index, layer->second});
             } else if (!haveAppId) {
                 return false;
@@ -1373,6 +1390,9 @@ bool prepareDwgEedRefs(
     }
     return haveAppId;
 }
+
+const char* const kEedLayerLeftOut =
+    "application data naming a layer not in the drawing";
 
 template <typename Object>
 bool prepareDwgCommonObjectState(Object& object, DRW::Version version) {
@@ -4099,7 +4119,10 @@ std::uint32_t dwgWriter15::addLayer(const DRW_Layer& lay) {
     if (const auto existing = m_writingCtx.layerMap.find(upper);
         existing != m_writingCtx.layerMap.end())
         return existing->second;
-    std::uint32_t h = m_handles.next();
+    // the current layer has the handle the HEADER gave it (CLAYER)
+    const std::uint32_t h = m_currentLayerHandle != 0
+            && upper == toUpperCase(m_currentLayerName)
+        ? m_currentLayerHandle : m_handles.next();
     m_writingCtx.layerMap[upper] = h;
     m_pendingLayers.emplace_back(h, lay);
     return h;
@@ -4109,8 +4132,13 @@ std::uint32_t dwgWriter15::addTextstyle(const DRW_Textstyle& ts) {
     if (m_dwgTableRecordsComplete)
         return 0;
     std::string upper = toUpperCase(ts.name);
-    if (upper.empty())
-        return 0;
+    if (upper.empty()) {
+        if ((ts.flags & 1) == 0)
+            return 0;
+        const std::uint32_t handle = m_handles.next();
+        m_pendingStyles.emplace_back(handle, ts);
+        return handle;
+    }
     const auto existing = m_writingCtx.styleMap.find(upper);
     if (existing != m_writingCtx.styleMap.end()) {
         if (existing->second == DRW::DwgStandardTextStyleHandle) {
@@ -4304,17 +4332,25 @@ bool dwgWriter15::collectPendingTableEedAppIds() {
 
 bool dwgWriter15::prepareEntityEed(DRW_Entity& entity) {
     entity.dwgEedCodePage = fileCodePageId();
-    return prepareDwgEedRefs(m_version, entity.extData, m_writingCtx,
-                              entity.dwgEedAppIdWriteRefs,
-                              entity.dwgEedLayerWriteRefs);
+    std::size_t leftOut = 0;
+    if (!prepareDwgEedRefs(m_version, entity.extData, m_writingCtx,
+                           entity.dwgEedAppIdWriteRefs,
+                           entity.dwgEedLayerWriteRefs, leftOut))
+        return false;
+    noteLeftOut(kEedLayerLeftOut, leftOut);
+    return true;
 }
 
 bool dwgWriter15::prepareTableEntryEed(
     const DRW_TableEntry& entry,
     std::vector<DRW_Entity::PendingHandleRef>& appIdRefs,
-    std::vector<DRW_Entity::PendingHandleRef>& layerRefs) const {
-    return prepareDwgEedRefs(m_version, entry.extData, m_writingCtx, appIdRefs,
-                              layerRefs);
+    std::vector<DRW_Entity::PendingHandleRef>& layerRefs) {
+    std::size_t leftOut = 0;
+    if (!prepareDwgEedRefs(m_version, entry.extData, m_writingCtx, appIdRefs,
+                           layerRefs, leftOut))
+        return false;
+    noteLeftOut(kEedLayerLeftOut, leftOut);
+    return true;
 }
 
 void dwgWriter15::prepareBlockOwnedEntity(DRW_Entity& entity) {
@@ -4566,6 +4602,12 @@ bool dwgWriter15::encodeEntity(DRW_Entity *ent) {
 
     dwgBufferW& body = beginObject(handle);
     bool ok = false;
+    struct RestoreLinkMode {
+        bool& flag;
+        bool previous;
+        ~RestoreLinkMode() { flag = previous; }
+    } restoreLinkMode{ent->m_dwgWriteExplicitLinks, ent->m_dwgWriteExplicitLinks};
+    ent->m_dwgWriteExplicitLinks = m_version == DRW::AC1015;
     if (m_version > DRW::AC1018) {
         m_objectStrings.reset();
         m_objectHandles.reset();
@@ -4583,15 +4625,95 @@ bool dwgWriter15::encodeEntity(DRW_Entity *ent) {
             m_entityEedWriteFailure = true;
         return fail();
     }
+    const std::uint64_t handleBaseBit = body.bitCount();
+    const std::size_t linkIndex = (ent->parentHandle != DRW::NoHandle ? 1u : 0u)
+        + ent->reactorHandles.size() + 1u;
+    std::uint64_t previousBit = 0;
+    std::uint64_t nextBit = 0;
+    if (m_version == DRW::AC1015) {
+        const auto& occurrences = m_objectHandles.handleOccurrences();
+        if (linkIndex + 1 >= occurrences.size())
+            return fail();
+        previousBit = occurrences[linkIndex].startBit;
+        nextBit = occurrences[linkIndex + 1].startBit;
+    }
     finishObject();
-
     if (objectWriteFailed())
         return fail();
+
+    if (m_version == DRW::AC1015) {
+        const std::size_t frameStart = m_objectMap.back().second;
+        const std::size_t bodyStart = m_buf.size() - m_objectBody.size() - 2u;
+        const std::uint64_t baseBit = bodyStart * 8u + handleBaseBit + 8u;
+        m_entityLinkPatches.push_back({ent->handle,
+            isCompoundEntityChild(*ent) ? ent->parentHandle : 0,
+            ent->eType == DRW::SEQEND,
+            frameStart, m_buf.size() - 2u,
+            baseBit + previousBit, baseBit + nextBit});
+    }
 
     if (!recordBlockOwnedEntity(*ent))
         return fail();
     if (!recordBlockInsertReference(*ent))
         return fail();
+    return true;
+}
+
+bool dwgWriter15::finalizeEntityLinks() {
+    if (m_version != DRW::AC1015)
+        return true;
+    std::map<std::uint32_t, const EntityLinkPatch*> patches;
+    for (const auto& patch : m_entityLinkPatches)
+        patches.emplace(patch.handle, &patch);
+    const auto patchChain = [this, &patches](std::vector<std::uint32_t> handles) {
+        for (std::size_t i = 0; i < handles.size(); ++i) {
+            const auto entry = patches.find(handles[i]);
+            if (entry == patches.cend())
+                continue; // Raw records retain their original link encoding.
+            const auto* patch = entry->second;
+            const auto write = [this](std::uint64_t bit, std::uint32_t handle) {
+                const std::uint8_t bytes[] = {
+                    static_cast<std::uint8_t>(handle >> 24),
+                    static_cast<std::uint8_t>(handle >> 16),
+                    static_cast<std::uint8_t>(handle >> 8),
+                    static_cast<std::uint8_t>(handle)};
+                return m_buf.patchRawBytesAtBit(bit, bytes, sizeof(bytes));
+            };
+            if (!write(patch->previousBit, i == 0 ? 0 : handles[i - 1])
+                || !write(patch->nextBit, i + 1 == handles.size() ? 0 : handles[i + 1]))
+                return false;
+            m_buf.patchRawShort16(patch->crcOffset,
+                m_buf.crc16(0xC0C1, patch->frameStart, patch->crcOffset));
+        }
+        return true;
+    };
+    const auto patchOwner = [&patches, &patchChain](
+            std::vector<std::uint32_t> handles) {
+        std::sort(handles.begin(), handles.end());
+        std::map<std::uint32_t, std::vector<std::uint32_t>> chains;
+        for (const auto handle : handles) {
+            const auto patch = patches.find(handle);
+            if (patch != patches.cend() && patch->second->sequenceEnd) {
+                if (!patchChain({handle}))
+                    return false;
+                continue;
+            }
+            const std::uint32_t owner = patch == patches.cend()
+                ? 0 : patch->second->compoundOwner;
+            chains[owner].push_back(handle);
+        }
+        for (const auto& chain : chains) {
+            if (!patchChain(chain.second))
+                return false;
+        }
+        return true;
+    };
+    if (!patchOwner(m_modelSpaceEntityHandles) || !patchOwner(m_paperSpaceEntityHandles))
+        return false;
+    for (const auto& block : m_userBlocks) {
+        if (!patchOwner(block.entityHandles))
+            return false;
+    }
     return true;
 }
 
@@ -4666,6 +4788,17 @@ bool dwgWriter15::writeDwgObjects() {
 
     // --- LAYER section ---
     {
+        // CLAYER names a layer that was never added: write it, so that the
+        // HEADER does not point at nothing
+        if (m_currentLayerHandle != 0
+            && m_writingCtx.layerMap.find(toUpperCase(m_currentLayerName))
+                == m_writingCtx.layerMap.end()) {
+            DRW_Layer current;
+            current.name = m_currentLayerName;
+            m_writingCtx.layerMap[toUpperCase(m_currentLayerName)] =
+                m_currentLayerHandle;
+            m_pendingLayers.emplace_back(m_currentLayerHandle, current);
+        }
         std::vector<std::uint32_t> layerChildren = {DRW::DwgLayer0Handle};
         for (auto& p : m_pendingLayers) layerChildren.push_back(p.first);
         if (!emitControlObject(

@@ -510,12 +510,7 @@ double dwgBuffer::getBitDouble(){
         std::memcpy(&ret, buffer, 8);
         return ret;
     }
-    else if (b == 2)
-        return 0.0;
-
-    // ODA's bit-code table reserves 11; treating it as zero silently accepts
-    // an invalid field and can leave subsequent object fields misinterpreted.
-    invalidate();
+    //    if (b == 2)
     return 0.0;
 }
 
@@ -781,37 +776,22 @@ std::string dwgBuffer::get8bitStr(){
     return str;
 }
 
-//internal since 2007
-//nullTerm = true if the stream may carry a two-byte terminator after the
-//declared units.  Some writers include the terminating code unit in the TU
-//length while others encode the length of the text and append the terminator.
-//Read the declared units first, then consume an extra terminator only when it
-//is actually present.  This keeps the cursor aligned for either representation
-//without allowing a speculative truncated read to poison the publishing
-//buffer.
+//internal since 2007 //pending: are 2 bytes null terminated??
+//nullTerm = true if string are 2 bytes null terminated from the stream
 std::string dwgBuffer::get16bitStr(std::uint16_t textSize, bool nullTerm){
     if (textSize == 0)
         return std::string();
     const std::uint32_t byteCount = static_cast<std::uint32_t>(textSize) * 2;
+    const std::uint32_t readCount = byteCount + (nullTerm ? 2U : 0U);
     std::vector<std::uint8_t> tmpBuffer;
     if (!DRW::resize(tmpBuffer, static_cast<int>(byteCount + 2)))
         return std::string();
-    if (!getBytes(tmpBuffer.data(), byteCount))
+    bool good = getBytes(tmpBuffer.data(), readCount);
+    if (!good)
         return std::string();
-
-    std::uint32_t readCount = byteCount;
-    if (nullTerm
-        && (tmpBuffer[byteCount - 2] != 0 || tmpBuffer[byteCount - 1] != 0)) {
-        // Probe on an independent cursor.  A failed probe (including EOF)
-        // must not make an otherwise valid length-delimited TU unreadable.
-        dwgBuffer probe = forkIndependent();
-        std::uint8_t terminator[2] = {0, 0};
-        if (probe.getBytes(terminator, 2)
-            && terminator[0] == 0 && terminator[1] == 0) {
-            if (!getBytes(tmpBuffer.data() + byteCount, 2))
-                return std::string();
-            readCount += 2;
-        }
+    if (!nullTerm) {
+        tmpBuffer[byteCount] = '\0';
+        tmpBuffer[byteCount + 1] = '\0';
     }
     std::string str(reinterpret_cast<char*>(tmpBuffer.data()), readCount);
 
@@ -840,29 +820,14 @@ std::string dwgBuffer::getENCText(){
    ts= total input size in bytes.
 **/
 std::string dwgBuffer::getUCSStr(std::uint16_t ts){
-    // Section-map names carry a byte length.  A single UTF-16 code unit is
-    // therefore valid (2 bytes); reject only empty or odd-length envelopes.
-    if (ts == 0 || (ts & 1u) != 0)
+    std::string strData;
+    if (ts<4) //at least 1 char
         return std::string();
-
-    const auto stripTrailingUtf16Nulls = [](std::string value) {
-        while (value.size() >= 2 && value[value.size() - 1] == '\0'
-               && value[value.size() - 2] == '\0') {
-            value.resize(value.size() - 2);
-        }
-        return value;
-    };
-    const auto stripTrailingUtf8Nulls = [](std::string value) {
-        while (!value.empty() && value.back() == '\0')
-            value.pop_back();
-        return value;
-    };
-
-    const std::string strData = get16bitStr(ts / 2, false);
+    strData = get16bitStr(ts/2, false);
     if (!decoder)
-        return stripTrailingUtf16Nulls(strData);
+        return strData;
 
-    return stripTrailingUtf8Nulls(decoder->toUtf8(strData));
+    return decoder->toUtf8(strData);
 }
 
 //TU unicode 16 bit (UCS) text converted to utf8

@@ -14,14 +14,19 @@
 #ifndef DRW_BASE_H
 #define DRW_BASE_H
 
-#define DRW_VERSION "2.0.0"
+#define DRW_VERSION "0.6.4"
+
+// Since 0.6.4 DRW_Hatch::angle and PatternLine::angle are radians for DXF too:
+// DXF groups 52 and 53 are converted from and to degrees at the DXF boundary,
+// as 50/51 always were. DWG and the gradient angle 460 stay radians.
+#define DRW_HATCH_ANGLE_RADIANS 1
 
 #include <array>
-#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -41,64 +46,6 @@
 
 #define UTF8STRING std::string
 #define DRW_UNUSED(x) (void)x
-
-// Preserve the historical public scalar aliases.  The target implementation
-// uses <cstdint> directly, but downstream filters still include these names.
-typedef signed char dint8;
-typedef signed short dint16;
-typedef signed int dint32;
-typedef long long int dint64;
-typedef unsigned char duint8;
-typedef unsigned short duint16;
-typedef unsigned int duint32;
-typedef unsigned long long int duint64;
-typedef float dfloat32;
-typedef double ddouble64;
-typedef long double ddouble80;
-
-/// Concrete OBJECTS operation used by a typed DataStorage writer. Several
-/// class identities can share one encoder, so this is separate from the
-/// DataStorage class binding and from file-local DWG class ordinals.
-///
-/// The operation identity is part of the public writer contract. Keep its
-/// declaration in the foundational public header so consumers do not need to
-/// include the implementation-only DWG utility header.
-enum class DwgDataStorageWriterOperation : std::uint8_t {
-    None,
-    WriteMLeaderStyle,
-    WriteTableStyle,
-    WriteMaterial,
-    WriteLightList,
-    WriteGroup,
-    WriteDictionary,
-    WriteXRecord,
-    WriteLayout,
-    WriteMLineStyle,
-    WriteAcDbPlaceholder,
-    WriteRasterVariables,
-    WriteWipeoutVariables,
-    WriteGeoData,
-    WriteSpatialFilter,
-    WriteScale,
-    WriteIDBuffer,
-    WriteLayerIndex,
-    WriteSpatialIndex,
-    WriteDictionaryVar,
-    WriteDictionaryWithDefault,
-    WriteSortEntsTable,
-    WriteFieldList,
-    WriteField,
-    WriteUnderlayDefinition,
-    WritePointCloudDef,
-    WriteNavisworksModelDef,
-    WritePointCloudColorMap,
-    WriteDbColor,
-    WriteDimensionAssociation,
-    WriteEvaluationGraph,
-    WriteTvDeviceProperties,
-    WriteVxControl,
-    WriteVxTableRecord
-};
 
 #if defined(WIN64) || defined(_WIN64) || defined(__WIN64__)
 #  define DRW_WIN
@@ -142,6 +89,16 @@ enum Version {
     AC1024,       //!< AutoCAD 2010/2011/2012
     AC1027,       //!< AutoCAD 2013/2014/2015/2016/2017
     AC1032,       //!< AutoCAD 2018/2019/2020
+};
+
+/** Input interpretation for DXF text; it never changes export encoding.
+ * LegacyLibreCadUtf8 is an explicit recovery choice for known pre-R2007
+ * DXF files whose default/ANSI_1252 header mislabeled UTF-8 text. The same
+ * bytes can be valid Windows-1252, so this is not automatic detection.
+ */
+enum class DxfTextEncoding {
+    Declared,
+    LegacyLibreCadUtf8
 };
 
 const std::unordered_map< const char*, DRW::Version > dwgVersionStrings {
@@ -194,92 +151,6 @@ BAD_READ_ENTITIES,    /*!< error in entities read process. */
 BAD_READ_OBJECTS,     /*!< error in objects read process. */
 BAD_READ_SECTION,     /*!< error in sections read process. */
 BAD_CODE_PARSED,      /*!< error in any parseCodes() method. */
-};
-
-//! Which public operation produced an operation diagnostic.
-enum class OperationKind : std::uint8_t {
-    None,
-    Read,
-    Write
-};
-
-//! Coarse phase shared by the DXF and DWG public façades.  The legacy
-//! DRW::error value remains the compatibility channel; this phase identifies
-//! where its first failure occurred.
-enum class OperationPhase : std::uint8_t {
-    None,
-    Argument,
-    Open,
-    Metadata,
-    FileHeader,
-    Header,
-    Handles,
-    Classes,
-    Tables,
-    Blocks,
-    Entities,
-    Objects,
-    RawSection,
-    Validation,
-    Allocation,
-    Callback,
-    Emit,
-    Flush,
-    Close,
-    Commit,
-    Cleanup,
-    Internal
-};
-
-//! Structured cause for the first failure in one public operation.
-enum class OperationCause : std::uint8_t {
-    None,
-    InvalidArgument,
-    UnsupportedVersion,
-    CallbackException,
-    ValidationFailure,
-    ResourceLimit,
-    AllocationFailure,
-    OpenFailure,
-    ReadFailure,
-    WriteFailure,
-    FlushFailure,
-    CloseFailure,
-    CommitFailure,
-    CleanupFailure,
-    InternalFailure
-};
-
-//! One bounded secondary failure recorded while cleaning up an operation.
-struct OperationDiagnosticEntry {
-    OperationPhase phase {OperationPhase::None};
-    OperationCause cause {OperationCause::None};
-    std::string code;
-    std::string message;
-    std::uint64_t offset {0};
-    std::uint32_t handle {0};
-    bool hasOffset {false};
-    bool hasHandle {false};
-};
-
-//! Structured diagnostic paired with the legacy DRW::error channel.
-//!
-//! `secondary` is intentionally bounded by the façade implementation.  It is
-//! a value type so callers can retain a snapshot after the façade is reused.
-struct OperationDiagnostic {
-    static constexpr std::size_t MaxSecondaryEntries = 16;
-    OperationKind operation {OperationKind::None};
-    OperationPhase phase {OperationPhase::None};
-    OperationCause cause {OperationCause::None};
-    std::string code;
-    std::string message;
-    std::uint64_t offset {0};
-    std::uint32_t handle {0};
-    bool hasOffset {false};
-    bool hasHandle {false};
-    std::vector<OperationDiagnosticEntry> secondary;
-
-    bool failed() const noexcept { return cause != OperationCause::None; }
 };
 
 enum class DebugLevel {
@@ -517,15 +388,6 @@ enum TransparencyCodes {
 
 } // namespace DRW
 
-// Global spellings are provided for consumers that follow the library's
-// DRW_* data-type convention; the canonical definitions remain in namespace
-// DRW alongside the legacy error/version enums.
-using DRW_OperationKind = DRW::OperationKind;
-using DRW_OperationPhase = DRW::OperationPhase;
-using DRW_OperationCause = DRW::OperationCause;
-using DRW_OperationDiagnosticEntry = DRW::OperationDiagnosticEntry;
-using DRW_OperationDiagnostic = DRW::OperationDiagnostic;
-
 //! Class to handle 3D coordinate point
 /*!
 *  Class to handle 3D coordinate point
@@ -721,6 +583,18 @@ public:
     }
     std::uint64_t rawDwgLayerReference() const noexcept {
         return dwgRawLayerReference;
+    }
+    struct ActiveDwgLayerReference {
+        std::uint64_t reference;
+        DRW::Version sourceVersion;
+    };
+    // Read-only transport provenance. A stale/edited spelling must never be
+    // serialized and reinstalled as an active unresolved layer reference.
+    std::optional<ActiveDwgLayerReference> activeDwgLayerReference() const noexcept {
+        if (!hasDwgRawLayerReference || vType != STRING || vCode != 1003 ||
+            content.s != &sdata || sdata != dwgRawLayerReferenceText)
+            return std::nullopt;
+        return ActiveDwgLayerReference{dwgRawLayerReference, dwgRawLayerReferenceVersion};
     }
     enum TYPE type() const { return vType;}
     int code() const { return vCode;}       /*!< returns dxf code of this value*/

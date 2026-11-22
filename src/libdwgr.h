@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <string>
 #include <memory>
 #include <set>
@@ -135,7 +136,32 @@ enum class DwgIntegrityCheckKind : std::uint8_t {
     ObjectMapCrc,
     ObjectMapDuplicateOffset,
     ObjectFrameBounds,
-    FrameLedgerTransition
+    FrameLedgerTransition,
+    /// The BLOCK_CONTROL object lists a block record that has no entry in the
+    /// object map: an erased record that the producer left in the list. Always
+    /// a Warning; the entry is skipped and every other record of the table is
+    /// read normally. `logicalHandle` is the absent record and `expected` is
+    /// the handle of the control. Only an ordinary entry of the block table is
+    /// tolerated: a missing model or paper space record, and a record that
+    /// any other table control lists and the object map lacks, fail the table
+    /// phase.
+    TableControlDanglingHandle,
+    /// The entity sweep rejected an entity whose owner handle names no
+    /// BLOCK_RECORD of the drawing: an erased block record whose entities were
+    /// left in the file. Always a Warning; the entity is not published and is
+    /// counted as an entity parse failure. `logicalHandle` is the entity,
+    /// `fileOffset` its frame and `expected` the absent owner. An INSERT or
+    /// POLYLINE with children is classified as one entity: its ATTRIB, VERTEX
+    /// and SEQEND frames name the group, not the block, so they are staged
+    /// under it and abandoned, each group counted as an entity parse failure,
+    /// when the sweep ends. An owner the sweep cannot read stays a structural
+    /// failure and gets no such diagnostic.
+    EntityOwnerRecordMissing,
+    /// An INSERT places a block record that BLOCK_CONTROL lists but the file
+    /// does not hold (see TableControlDanglingHandle). Always an Error: the
+    /// INSERT is not published and the read fails. `logicalHandle` is the
+    /// INSERT, `fileOffset` its frame and `expected` the absent block record.
+    EntityBlockRecordErased
 };
 
 /// Version of the field and enum contract carried by DwgIntegrityDiagnostic.
@@ -207,7 +233,9 @@ DwgDataStorageWriterBinding findDwgDataStorageWriterBinding(
 
 /// Public DWG read/write API.  Renamed from `class dwgR` (read-only)
 /// to `class dwgRW` (read + write) on 2026-05-14 to mirror the
-/// combined `class dxfRW` for DXF.
+/// combined `class dxfRW` for DXF.  The legacy name `dwgR` remains
+/// available via a `using dwgR = dwgRW;` alias at the bottom of this
+/// header so existing call sites compile unchanged.
 class dwgRW {
 public:
     explicit dwgRW(const char* name);
@@ -217,26 +245,16 @@ public:
     [[nodiscard]] bool readBuffer(const std::uint8_t *data, std::uint64_t size,
                     DRW_Interface *interface_, bool ext);
 
-    /**
-     * Set the aggregate object-map entry ceiling for each subsequent DWG
-     * read. The default is a resource limit of one million entries, not a
-     * DWG semantic maximum; set zero to reject the first entry or raise it
-     * explicitly for intentionally larger inputs.
-     */
-    void setDwgReadObjectBudget(std::size_t maxObjects) noexcept {
-        m_dwgReadObjectBudget = maxObjects;
-    }
-    /** Return the aggregate object-map ceiling used by subsequent DWG reads. */
-    std::size_t dwgReadObjectBudget() const noexcept {
-        return m_dwgReadObjectBudget;
-    }
-
     /// Write the in-memory model (driven via DRW_Interface callbacks)
     /// out to the file named at construction.
     /// The `bin` parameter is ignored — DWG is always binary — but
     /// kept for API symmetry with `dxfRW::write`.  Returns true on
     /// success, false on error; error code accessible via `getError()`.
     [[nodiscard]] bool write(DRW_Interface *interface_, DRW::Version ver, bool bin);
+    /// Requires a nonnull per-call verifier; ordinary write remains unchecked.
+    [[nodiscard]] bool writeVerified(DRW_Interface *interface_, DRW::Version ver,
+                                    bool bin, DRW_StagedFileVerifier verifier,
+                                    void* context);
 
     struct WriteSkipCounters {
         std::size_t entityWrites { 0 };
@@ -254,6 +272,9 @@ public:
         }
     };
     WriteSkipCounters getWriteSkipCounters() const { return m_writeSkipCounters; }
+    /// What the last write left out of objects it wrote, by what it was, and
+    /// how often; see dxfRW::leftOut().
+    const std::map<std::string, std::size_t> &leftOut() const { return m_leftOut; }
     /// Mark the current callback-driven write as incomplete. Ordinary
     /// per-record false returns remain recoverable skips; callers use this
     /// latch when a required phase item could not be emitted.
@@ -597,12 +618,8 @@ public:
     bool canWriteDwgDataStorageBinding(
         DwgDataStorageWriterBinding binding) const;
     DRW::error getError() const {return error;}
-    /// Snapshot the first failure and bounded cleanup evidence from the most
-    /// recent read/write operation.  The legacy getError() value remains the
-    /// compatibility channel.
-    DRW_OperationDiagnostic getLastDiagnostic() const;
     /// The resolved source codepage name (e.g. "ANSI_1252"), captured from the
-    /// reader's DWG metadata after a successful read. Empty before any read.
+    /// reader's DRW_TextCodec after a successful read. Empty before any read.
     std::string getCodePage() const { return codePage; }
     /// Per-entity parseDwg failures accumulated during the load. These
     /// are warnings — the file still loads with the surviving entities.
@@ -613,6 +630,17 @@ public:
     /// load. Like getEntityParseFailures, these are non-fatal warnings — the
     /// file still loads with the surviving objects. Zero on a clean load.
     size_t getObjectParseFailures() const;
+    /// Block records the drawing's block table lists but the file does not
+    /// hold (erased records the producer left in the list). Each was skipped;
+    /// nothing that lives in the file names them, or the read would have
+    /// failed. Zero on a clean load. Surface next to getEntityParseFailures
+    /// so users know the drawing was not read as a clean one.
+    size_t getDanglingBlockRecords() const;
+    /// Entities skipped because the block record that owned them no longer
+    /// exists (the leftovers of an erased block, typically an anonymous
+    /// dimension block's BLOCK, ENDBLK and contents). Each is also counted by
+    /// getEntityParseFailures.
+    size_t getOrphanedEntities() const;
     /// CLASSES-section CRC mismatches (warn-only compatibility policy). Zero
     /// CRC fields are treated as absent for legacy writers; non-zero
     /// mismatches are surfaced as a non-fatal diagnostic.
@@ -667,6 +695,8 @@ bool testReader();
     friend class dwgReader;
 
 private:
+    bool writeImpl(DRW_Interface *interface_, DRW::Version ver, bool bin,
+                   DRW_StagedFileVerifier verifier, void* context);
     friend class DwgCompoundWriteTestAccess;
     friend class DwgWriteFailureTestAccess;
 
@@ -697,20 +727,9 @@ private:
     [[nodiscard]] bool openFile(std::ifstream *filestr);
     [[nodiscard]] bool openBuffer(std::unique_ptr<dwgBuffer> buffer);
     [[nodiscard]] bool readInstalledReader();
-    void captureReaderDiagnostics(bool readSucceeded);
+    void captureReaderDiagnostics();
     void resetReadDiagnostics();
     void resetWriteSkipCounters();
-    void beginOperationDiagnostic(DRW::OperationKind kind);
-    void recordOperationDiagnostic(DRW::OperationPhase phase,
-                                   DRW::OperationCause cause,
-                                   const char* code,
-                                   const char* message,
-                                   std::uint64_t offset = 0,
-                                   bool hasOffset = false,
-                                   std::uint32_t handle = 0,
-                                   bool hasHandle = false,
-                                   bool secondary = false);
-    void recordOperationDiagnosticForError(DRW::error value);
     [[nodiscard]] bool recordWriteResult(WriteSkipKind kind, bool ok);
     [[nodiscard]] bool writeObjectTransaction(
         WriteSkipKind kind, const std::function<bool()>& write);
@@ -773,6 +792,10 @@ private:
     /// Captured from reader->m_objectParseFailures before reader.reset()
     /// so getObjectParseFailures() works post-read.
     size_t m_objectParseFailures { 0 };
+    /// Captured from reader->m_danglingBlockRecords before reader.reset().
+    size_t m_danglingBlockRecords { 0 };
+    /// Captured from reader->m_orphanedEntityRejections before reader.reset().
+    size_t m_orphanedEntities { 0 };
     /// Captured from reader->m_classesCrcMismatch before reader.reset()
     /// so getClassesCrcMismatch() works post-read.
     size_t m_classesCrcMismatch { 0 };
@@ -799,7 +822,7 @@ private:
     std::vector<std::string> m_layerNameOrder;
     std::vector<std::string> m_ltypeNameOrder;
     WriteSkipCounters m_writeSkipCounters;
-    std::size_t m_dwgReadObjectBudget { 1000000u };
+    std::map<std::string, std::size_t> m_leftOut;
     std::size_t m_successfulEntityWrites { 0 };
     std::uint32_t m_lastSuccessfulEntityHandle { 0 };
     DRW::DwgObjectFrameReceipt m_lastDwgObjectFrame;
@@ -813,41 +836,11 @@ private:
     bool m_failNextCompoundSeqEndForTest { false };
     bool m_failNextFieldClassRegistrationForTest { false };
     bool m_failAfterFirstBlockOwnedEntityForTest { false };
-    DRW_OperationDiagnostic m_lastDiagnostic;
 
 };
 
-/// Deprecated read-only façade retained for source compatibility.  It owns
-/// the new implementation rather than inheriting from a class with a
-/// non-virtual destructor, and forwards the complete historical read surface.
-class dwgR {
-public:
-    explicit dwgR(const char* name);
-    ~dwgR();
-    bool read(DRW_Interface *interface_, bool ext) {
-        return implementation.read(interface_, ext);
-    }
-    bool getPreview() { return implementation.getPreview(); }
-    DRW::Version getVersion() const { return implementation.getVersion(); }
-    DRW::error getError() const { return implementation.getError(); }
-    std::string getCodePage() const { return implementation.getCodePage(); }
-    DRW_OperationDiagnostic getLastDiagnostic() const {
-        return implementation.getLastDiagnostic();
-    }
-    size_t getEntityParseFailures() const {
-        return implementation.getEntityParseFailures();
-    }
-    std::unordered_map<std::string, size_t> getSkippedCustomClasses() const {
-        return implementation.getSkippedCustomClasses();
-    }
-    std::unordered_map<std::string, size_t> getSkippedUnsupportedObjects() const {
-        return implementation.getSkippedUnsupportedObjects();
-    }
-    bool testReader() { return implementation.testReader(); }
-    void setDebug(DRW::DebugLevel lvl) { implementation.setDebug(lvl); }
-
-private:
-    dwgRW implementation;
-};
+/// Deprecated alias: existing call sites continue to compile.  Remove
+/// after one release cycle once internal renames are propagated.
+using dwgR = dwgRW;
 
 #endif
