@@ -286,10 +286,13 @@ std::uint32_t dwgCompressor::litLength18(){
 }
 
 bool dwgCompressor::decompress18(const std::uint8_t *cbuf, std::uint8_t *dbuf, std::uint64_t csize, std::uint64_t dsize){
+    if (csize > std::numeric_limits<std::uint32_t>::max()
+        || dsize > std::numeric_limits<std::uint32_t>::max())
+        return false;
     compressedBuffer = cbuf;
     decompBuffer = dbuf;
-    compressedSize = csize;
-    decompSize = dsize;
+    compressedSize = static_cast<std::uint32_t>(csize);
+    decompSize = static_cast<std::uint32_t>(dsize);
     compressedPos = 0;
     decompPos = 0;
     compressedGood = true;
@@ -759,10 +762,13 @@ std::uint32_t dwgCompressor::litLength21(std::uint8_t opCode)
 }
 
 bool dwgCompressor::decompress21(const std::uint8_t *cbuf, std::uint8_t *dbuf, std::uint64_t csize, std::uint64_t dsize){
+    if (csize > std::numeric_limits<std::uint32_t>::max()
+        || dsize > std::numeric_limits<std::uint32_t>::max())
+        return false;
     compressedBuffer = cbuf;
     decompBuffer = dbuf;
-    compressedSize = csize;
-    decompSize = dsize;
+    compressedSize = static_cast<std::uint32_t>(csize);
+    decompSize = static_cast<std::uint32_t>(dsize);
     compressedPos = 0;
     decompPos = 0;
     compressedGood = true;

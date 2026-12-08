@@ -1123,7 +1123,8 @@ bool dwgReader21::readFileHeader() {
                           DwgIntegrityPhase::SectionMap);
             return false;
         }
-        secInfo.name = SectionsMapBuf.getUCSStr(SectionNameLength);
+        secInfo.name = SectionsMapBuf.getUCSStr(
+            static_cast<std::uint16_t>(SectionNameLength)); // checked above
         if (!SectionsMapBuf.isGood()) {
             recordFailure(DwgIntegrityCheckKind::PageRange,
                           DwgIntegrityPhase::SectionMap);

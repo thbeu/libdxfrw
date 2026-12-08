@@ -15,6 +15,7 @@
 
 #include <fstream>
 #include <sstream>
+#include <limits>
 #include <memory>
 #include "../drw_base.h"
 #include "dwgutil.h"
@@ -215,9 +216,16 @@ public:
     // fails the owning object cursor.
     void invalidate() {*invalidState = true;}
     bool getBytes(std::uint8_t *buf, std::uint64_t size);
-    int numRemainingBytes() const {return (maxSize- filestr->getPos());}
+    int numRemainingBytes() const {
+        const std::uint64_t pos = filestr->getPos();
+        if (pos >= maxSize)
+            return 0;
+        const std::uint64_t remaining = maxSize - pos;
+        return remaining > static_cast<std::uint64_t>(std::numeric_limits<int>::max())
+            ? std::numeric_limits<int>::max() : static_cast<int>(remaining);
+    }
 
-    std::uint16_t crc8(std::uint16_t dx,std::int32_t start,std::int32_t end);
+    std::uint16_t crc8(std::uint16_t dx,std::int64_t start,std::int64_t end);
     std::uint32_t crc32(std::uint32_t seed,std::int32_t start,std::int32_t end);
 
 //    std::uint8_t getCurrByte(){return currByte;}

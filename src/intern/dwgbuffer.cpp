@@ -1148,7 +1148,7 @@ std::uint32_t crc32Fold(const std::uint8_t *p, int n, std::uint32_t seed) {
 }
 } // namespace
 
-std::uint16_t dwgBuffer::crc8(std::uint16_t dx,std::int32_t start,std::int32_t end){
+std::uint16_t dwgBuffer::crc8(std::uint16_t dx,std::int64_t start,std::int64_t end){
     // Guard against a negative/empty byte range from a corrupt section size:
     // `new std::uint8_t[end-start]` would compute a negative size (huge size_t).
     // An empty fold leaves the seed unchanged, so return dx.
