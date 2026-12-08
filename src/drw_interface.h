@@ -322,6 +322,17 @@ public:
     (void)data;
   }
 
+  /** Called for every DXF 3DSOLID entity, after addModelerGeometry's checks. */
+  virtual void add3dSolid(const DRW_Entity &data) { (void)data; }
+
+  /** Called for each ACDSDATA record: the ASM_Data bytes of the entity with
+   *  the given handle (group 320). */
+  virtual void addAcdsData(const std::string &entityHandle,
+                           const std::vector<unsigned char> &data) {
+    (void)entityHandle;
+    (void)data;
+  }
+
   /** Called for LIGHT entity metadata. */
   virtual void addLight(const DRW_Light &data) { (void)data; }
 
@@ -347,7 +358,11 @@ public:
 
   /** Called for every attribute definition in a BLOCK. The default preserves
    * source compatibility for consumers that do not model attribute metadata. */
-  virtual void addAttDef(const DRW_Attdef &data) { (void)data; }
+  virtual void addAttDef(const DRW_Attdef &data) { addAttdef(data); }
+
+  /** Deprecated alias of addAttDef, kept for consumers that override it. The
+   * default addAttDef forwards here; new code should override addAttDef. */
+  virtual void addAttdef(const DRW_Attdef &data) { (void)data; }
 
   /**
    * Called for every aligned dimension entity.

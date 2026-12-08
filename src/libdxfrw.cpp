@@ -914,6 +914,17 @@ public:
     DRW_BLOCK_EVENT_VALUE(addModelerGeometry, DRW_ModelerGeometry)
     DRW_BLOCK_EVENT_VALUE(addRawDxfEntity, DRW_RawDxfObject)
 
+    // add3dSolid is only called with the DRW_ModelerGeometry of a 3DSOLID.
+    void add3dSolid(const DRW_Entity& data) override {
+        const auto* geom = dynamic_cast<const DRW_ModelerGeometry*>(&data);
+        if (geom == nullptr)
+            return;
+        recordValue(*geom, [](DRW_Interface& target,
+                              const DRW_ModelerGeometry& value) {
+            target.add3dSolid(value);
+        });
+    }
+
 #undef DRW_BLOCK_EVENT_POINTER
 #undef DRW_BLOCK_EVENT_VALUE
 
@@ -8081,6 +8092,65 @@ bool dxfRW::processDxf() {
     return setError(DRW::BAD_UNKNOWN);
 }
 
+namespace {
+
+int acdsHexNibble(char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    return 0;
+}
+
+// Hands every ACDSRECORD of an ACDSDATA section to the interface. A record
+// names its owning entity in group 320 and carries the ASM_Data payload as hex
+// text in group 310, after group 2 "ASM_Data". Other records are skipped.
+void dispatchAcdsDataRecords(const DRW_RawDxfSection& section,
+                             DRW_Interface& iface) {
+    bool inRecord = false;
+    bool inAsmData = false;
+    std::string entityHandle;
+    std::string hexData;
+    const auto finishRecord = [&]() {
+        if (inRecord && !entityHandle.empty() && !hexData.empty()) {
+            std::vector<unsigned char> bytes;
+            bytes.reserve(hexData.size() / 2);
+            for (std::size_t i = 0; i + 1 < hexData.size(); i += 2)
+                bytes.push_back(static_cast<unsigned char>(
+                    (acdsHexNibble(hexData[i]) << 4)
+                    | acdsHexNibble(hexData[i + 1])));
+            iface.addAcdsData(entityHandle, bytes);
+        }
+        inRecord = false;
+        inAsmData = false;
+        entityHandle.clear();
+        hexData.clear();
+    };
+    for (const DRW_Variant& value : section.m_groups) {
+        if (value.code() == 0) {
+            finishRecord();
+            inRecord = value.type() == DRW_Variant::STRING
+                       && dxfKeywordEquals(value.c_str(), "ACDSRECORD");
+            continue;
+        }
+        if (!inRecord || value.type() != DRW_Variant::STRING)
+            continue;
+        if (value.code() == 320) {
+            entityHandle = value.c_str();
+        } else if (value.code() == 2) {
+            if (dxfKeywordEquals(value.c_str(), "ASM_Data"))
+                inAsmData = true;
+        } else if (value.code() == 310 && inAsmData) {
+            hexData += value.c_str();
+        }
+    }
+    finishRecord();
+}
+
+}  // namespace
+
 bool dxfRW::processRawDxfSection(const std::string& sectionName) {
     if (sectionName.empty())
         return setError(DRW::BAD_READ_SECTION);
@@ -8099,6 +8169,8 @@ bool dxfRW::processRawDxfSection(const std::string& sectionName) {
             if (applicationDepth != 0)
                 return setError(DRW::BAD_CODE_PARSED);
             section.m_version = reader->getSourceVersion();
+            if (dxfKeywordEquals(sectionName, "ACDSDATA"))
+                dispatchAcdsDataRecords(section, *iface);
             iface->addRawDxfSection(section);
             return true;
         }
@@ -10863,6 +10935,8 @@ bool dxfRW::processModelerGeometry() {
             DRW_DBG(nextentity); DRW_DBG("\n");
             if (!acceptEntityCallbackBoundary())
                 return setError(DRW::BAD_READ_ENTITIES);
+            if (type == DRW::E3DSOLID)
+                iface->add3dSolid(geom);
             iface->addModelerGeometry(geom);
             return true;
         }
