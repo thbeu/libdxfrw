@@ -13738,16 +13738,24 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         m_dxfPatternDashCountSeen = false;
         break;
     case 43:
-        if (!patternLines.empty()) patternLines.back().baseX = reader->getDouble();
+        if (patternLines.empty())
+            return DRW_Point::parseCode(code, reader);
+        patternLines.back().baseX = reader->getDouble();
         break;
     case 44:
-        if (!patternLines.empty()) patternLines.back().baseY = reader->getDouble();
+        if (patternLines.empty())
+            return DRW_Point::parseCode(code, reader);
+        patternLines.back().baseY = reader->getDouble();
         break;
     case 45:
-        if (!patternLines.empty()) patternLines.back().offsetX = reader->getDouble();
+        if (patternLines.empty())
+            return DRW_Point::parseCode(code, reader);
+        patternLines.back().offsetX = reader->getDouble();
         break;
     case 46:
-        if (!patternLines.empty()) patternLines.back().offsetY = reader->getDouble();
+        if (patternLines.empty())
+            return DRW_Point::parseCode(code, reader);
+        patternLines.back().offsetY = reader->getDouble();
         break;
     case 79: // dash count — the 49s that follow will accumulate
         if (patternLines.empty() || m_dxfPatternDashCountSeen)
@@ -13758,8 +13766,9 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         m_dxfPatternDashCountSeen = true;
         return DRW::reserve(patternLines.back().dashList, m_dxfPatternDashCountExpected);
     case 49:
-        if (patternLines.empty()
-            || patternLines.back().dashList.size() >= static_cast<std::size_t>(kMaxHatchItems)
+        if (patternLines.empty())
+            return DRW_Point::parseCode(code, reader);
+        if (patternLines.back().dashList.size() >= static_cast<std::size_t>(kMaxHatchItems)
             || (m_dxfPatternDashCountExpected >= 0
                 && patternLines.back().dashList.size()
                     >= static_cast<std::size_t>(m_dxfPatternDashCountExpected)))
