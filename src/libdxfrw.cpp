@@ -4210,6 +4210,8 @@ bool dxfRW::writeLeader(DRW_Leader *ent){
         m_writeError = true;
         return false;
     }
+    if (ent->vertexlist.size() < 2)
+        return true; // skip malformed LEADER without enough vertices
 
     {
         EntityRecordScope scope(*this, ent);
