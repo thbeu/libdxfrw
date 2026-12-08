@@ -13918,7 +13918,7 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         m_boundaryHandleCount = 0;
         loop = std::make_shared<DRW_HatchLoop>(reader->getInt32());
         looplist.push_back(loop);
-        if (reader->getInt32() & 2) {
+        if (loop->type & 2) {
             ispol = true;
             clearEntities();
             pline = std::make_shared<DRW_LWPolyline>();
