@@ -34,7 +34,7 @@
 /// destroy the previous file.
 class DwgDxfOutputTransaction final {
 public:
-    DwgDxfOutputTransaction(const std::string& target,
+    DwgDxfOutputTransaction(const std::filesystem::path& target,
                             std::ios::openmode mode);
     ~DwgDxfOutputTransaction();
 

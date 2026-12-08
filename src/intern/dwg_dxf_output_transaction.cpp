@@ -38,8 +38,8 @@
 #endif
 
 DwgDxfOutputTransaction::DwgDxfOutputTransaction(
-    const std::string& target, std::ios::openmode mode)
-    : m_target(std::filesystem::path(target)), m_mode(mode) {}
+    const std::filesystem::path& target, std::ios::openmode mode)
+    : m_target(target), m_mode(mode) {}
 
 DwgDxfOutputTransaction::~DwgDxfOutputTransaction() {
     if (!m_committed)
@@ -53,16 +53,17 @@ bool DwgDxfOutputTransaction::createExclusiveTemporary() {
     const std::filesystem::path directory =
         m_target.parent_path().empty() ? std::filesystem::path(".")
                                        : m_target.parent_path();
-    const std::string name = m_target.filename().string();
+    const std::filesystem::path name = m_target.filename();
     if (name.empty())
         return false;
 
     const auto stamp = std::chrono::steady_clock::now()
                            .time_since_epoch().count();
     for (std::uint32_t attempt = 0; attempt != 128; ++attempt) {
-        m_temporary = directory /
-            (name + ".libdxfrw-" + std::to_string(stamp) + "-"
-             + std::to_string(attempt));
+        std::filesystem::path temporaryName = name;
+        temporaryName += ".libdxfrw-" + std::to_string(stamp) + "-"
+            + std::to_string(attempt);
+        m_temporary = directory / temporaryName;
 #if defined(_WIN32)
         const int descriptor = _wopen(
             m_temporary.c_str(), _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY,

@@ -382,7 +382,7 @@ struct dwgRW::DwgWriteTransaction {
     secObjects
 };*/
 
-dwgRW::dwgRW(const char* name)
+dwgRW::dwgRW(const wchar_t* name)
     : fileName{ name }
 {
     DRW_DBGSL(DRW_dbg::Level::None);
@@ -696,8 +696,6 @@ bool dwgRW::read(DRW_Interface *interface_, bool ext){
     applyExt = ext;
     iface = interface_;
     resetReadDiagnostics();
-
-//testReader();return false;
 
     std::ifstream filestr;
     isOk = openFile(&filestr);
