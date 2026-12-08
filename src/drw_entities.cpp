@@ -5264,14 +5264,14 @@ void DRW_Spline::encodeDwgSplineBody(DRW::Version version, dwgBufferW *buf) cons
     if (scenario == 1) {
         for (double k : knotslist) buf->putBitDouble(k);
         for (size_t i = 0; i < controllist.size(); ++i) {
-            buf->put3BitDouble(*controllist[i]);
+            buf->put3BitDouble(controllist[i]);
             if (!weightlist.empty()) {
                 double w = (i < weightlist.size()) ? weightlist[i] : 1.0;
                 buf->putBitDouble(w);
             }
         }
     } else {
-        for (const auto& fp : fitlist) buf->put3BitDouble(*fp);
+        for (const auto& fp : fitlist) buf->put3BitDouble(fp);
     }
 }
 
@@ -5543,9 +5543,9 @@ bool DRW_LWPolyline::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint3
     bool anyWidth = false;
     bool anyVertexId = false;
     for (const auto& v : vertlist) {
-        if (v && v->bulge    != 0.0) anyBulge = true;
-        if (v && (v->stawidth != 0.0 || v->endwidth != 0.0)) anyWidth = true;
-        if (v && v->identifier != 0) anyVertexId = true;
+        if (v.bulge    != 0.0) anyBulge = true;
+        if ((v.stawidth != 0.0 || v.endwidth != 0.0)) anyWidth = true;
+        if (v.identifier != 0) anyVertexId = true;
     }
     if (anyBulge) dwgFlags |= 0x10;
     if (anyWidth) dwgFlags |= 0x20;
@@ -5569,24 +5569,24 @@ bool DRW_LWPolyline::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint3
         // First vertex as 2RD.  Subsequent vertices as 2DD relative to
         // the previous, with putDefaultDouble always emitting code 0b11
         // (full RD); the reader's getDefaultDouble returns the raw value.
-        buf->putRawDouble(vertlist[0]->x);
-        buf->putRawDouble(vertlist[0]->y);
+        buf->putRawDouble(vertlist[0].x);
+        buf->putRawDouble(vertlist[0].y);
         for (size_t i = 1; i < vertlist.size(); ++i) {
-            buf->putDefaultDouble(vertlist[i-1]->x, vertlist[i]->x);
-            buf->putDefaultDouble(vertlist[i-1]->y, vertlist[i]->y);
+            buf->putDefaultDouble(vertlist[i-1].x, vertlist[i].x);
+            buf->putDefaultDouble(vertlist[i-1].y, vertlist[i].y);
         }
         if (dwgFlags & 0x10) {
             for (const auto& v : vertlist)
-                buf->putBitDouble(v->bulge);
+                buf->putBitDouble(v.bulge);
         }
         if (version > DRW::AC1021 && (dwgFlags & 0x400)) {
             for (const auto& v : vertlist)
-                buf->putBitLong(static_cast<std::int32_t>(v->identifier));
+                buf->putBitLong(static_cast<std::int32_t>(v.identifier));
         }
         if (dwgFlags & 0x20) {
             for (const auto& v : vertlist) {
-                buf->putBitDouble(v->stawidth);
-                buf->putBitDouble(v->endwidth);
+                buf->putBitDouble(v.stawidth);
+                buf->putBitDouble(v.endwidth);
             }
         }
     }
@@ -9790,10 +9790,10 @@ void DRW_LWPolyline::applyExtrusion(){
         calculateAxis(extPoint);
         for (unsigned int i=0; i<vertlist.size(); i++) {
 			auto& vert = vertlist.at(i);
-            DRW_Coord v(vert->x, vert->y, elevation);
+            DRW_Coord v(vert.x, vert.y, elevation);
             extrudePoint(extPoint, &v);
-            vert->x = v.x;
-            vert->y = v.y;
+            vert.x = v.x;
+            vert.y = v.y;
         }
     }
 }
@@ -9805,8 +9805,8 @@ bool DRW_LWPolyline::parseCode(int code, const std::unique_ptr<dxfReader>& reade
             || (m_dxfVertexCountSeen
                 && vertlist.size() >= static_cast<std::size_t>(vertexnum)))
             return false;
-		vertex = std::make_shared<DRW_Vertex2D>();
-        vertlist.push_back(vertex);
+		vertlist.emplace_back();
+		vertex = &vertlist.back();  // valid until the next vertex is added
         vertex->x = reader->getDouble();
         break; }
     case 20:
@@ -9875,11 +9875,11 @@ bool DRW_LWPolyline::validateDxf() const {
 bool DRW_LWPolyline::validatePayloadFields() const {
     const auto finite = [](double value) { return std::isfinite(value); };
     const auto finiteVertex = [&finite](const auto& vertex) {
-        return vertex != nullptr && finite(vertex->x) && finite(vertex->y)
-            && finite(vertex->stawidth) && finite(vertex->endwidth)
-            && finite(vertex->bulge)
-            && vertex->identifier >= std::numeric_limits<std::int32_t>::min()
-            && vertex->identifier <= std::numeric_limits<std::int32_t>::max();
+        return finite(vertex.x) && finite(vertex.y)
+            && finite(vertex.stawidth) && finite(vertex.endwidth)
+            && finite(vertex.bulge)
+            && vertex.identifier >= std::numeric_limits<std::int32_t>::min()
+            && vertex.identifier <= std::numeric_limits<std::int32_t>::max();
     };
 
     // LWPOLYLINE group 70 has only the closed and linetype-generation bits.
@@ -9902,7 +9902,7 @@ bool DRW_LWPolyline::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_
         thickness = 0.0;
         extPoint = DRW_Coord{0.0, 0.0, 1.0};
         vertlist.clear();
-        vertex.reset();
+        vertex = nullptr;
         m_dxfVertexCountSeen = false;
     };
     resetState();
@@ -9969,7 +9969,7 @@ bool DRW_LWPolyline::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_
     if (!proxyEntityHasBits(*buf, bodyEndBit, vertexBits))
         return fail();
 
-    std::vector<std::shared_ptr<DRW_Vertex2D>> parsedVertices;
+    std::vector<DRW_Vertex2D> parsedVertices;
     if (!DRW::reserve(parsedVertices, parsedVertexCount))
         return fail();
 
@@ -10014,26 +10014,25 @@ bool DRW_LWPolyline::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_
 
     if (parsedVertexCount > 0) { //verify if is lwpol without vertex (empty)
         // add vertexes
-		auto parsedVertex = std::make_shared<DRW_Vertex2D>();
-		if (!readBoundedRawDouble(*buf, bodyEndBit, parsedVertex->x)
-		    || !readBoundedRawDouble(*buf, bodyEndBit, parsedVertex->y))
+		DRW_Vertex2D parsedVertex;
+		if (!readBoundedRawDouble(*buf, bodyEndBit, parsedVertex.x)
+		    || !readBoundedRawDouble(*buf, bodyEndBit, parsedVertex.y))
 		    return fail();
 		parsedVertices.push_back(parsedVertex);
-		auto pv = parsedVertex;
 		for (std::uint32_t i = 1; i < parsedVertexCount; ++i){
-			parsedVertex = std::make_shared<DRW_Vertex2D>();
+			const DRW_Vertex2D pv = parsedVertices.back();
+			parsedVertex = DRW_Vertex2D();
 			if (version < DRW::AC1015) {//14-
-                if (!readBoundedRawDouble(*buf, bodyEndBit, parsedVertex->x)
-                    || !readBoundedRawDouble(*buf, bodyEndBit, parsedVertex->y))
+                if (!readBoundedRawDouble(*buf, bodyEndBit, parsedVertex.x)
+                    || !readBoundedRawDouble(*buf, bodyEndBit, parsedVertex.y))
                     return fail();
             } else {
-                if (!readBoundedDefaultDouble(*buf, bodyEndBit, pv->x,
-                                               parsedVertex->x)
-                    || !readBoundedDefaultDouble(*buf, bodyEndBit, pv->y,
-                                                  parsedVertex->y))
+                if (!readBoundedDefaultDouble(*buf, bodyEndBit, pv.x,
+                                               parsedVertex.x)
+                    || !readBoundedDefaultDouble(*buf, bodyEndBit, pv.y,
+                                                  parsedVertex.y))
                     return fail();
             }
-			pv = parsedVertex;
 			parsedVertices.push_back(parsedVertex);
         }
     }
@@ -10046,7 +10045,7 @@ bool DRW_LWPolyline::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_
 		if (!readBoundedBitDouble(*buf, bodyEndBit, bulge))
 		    return fail();
         if (i < parsedVertices.size())
-            parsedVertices.at(i)->bulge = bulge;
+            parsedVertices.at(i).bulge = bulge;
     }
     //add vertexId
     if (version > DRW::AC1021) {//2010+
@@ -10055,7 +10054,7 @@ bool DRW_LWPolyline::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_
 			if (!readBoundedBitLong(*buf, bodyEndBit, vertexId))
 			    return fail();
             if (i < parsedVertices.size())
-                parsedVertices.at(i)->identifier = vertexId;
+                parsedVertices.at(i).identifier = vertexId;
         }
     }
     //add widths
@@ -10066,16 +10065,16 @@ bool DRW_LWPolyline::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_
 		    || !readBoundedBitDouble(*buf, bodyEndBit, endW))
 		    return fail();
         if (i < parsedVertices.size()) {
-            parsedVertices.at(i)->stawidth = staW;
-            parsedVertices.at(i)->endwidth = endW;
+            parsedVertices.at(i).stawidth = staW;
+            parsedVertices.at(i).endwidth = endW;
         }
     }
     if (DRW_DBGGL == DRW_dbg::Level::Debug){
         DRW_DBG("\nVertex list: ");
         for (auto& pv: parsedVertices) {
-            DRW_DBG("\n   x: "); DRW_DBG(pv->x); DRW_DBG(" y: "); DRW_DBG(pv->y); DRW_DBG(" bulge: "); DRW_DBG(pv->bulge);
-            DRW_DBG(" stawidth: "); DRW_DBG(pv->stawidth); DRW_DBG(" endwidth: "); DRW_DBG(pv->endwidth);
-            DRW_DBG(" identifier: "); DRW_DBG(pv->identifier);
+            DRW_DBG("\n   x: "); DRW_DBG(pv.x); DRW_DBG(" y: "); DRW_DBG(pv.y); DRW_DBG(" bulge: "); DRW_DBG(pv.bulge);
+            DRW_DBG(" stawidth: "); DRW_DBG(pv.stawidth); DRW_DBG(" endwidth: "); DRW_DBG(pv.endwidth);
+            DRW_DBG(" identifier: "); DRW_DBG(pv.identifier);
         }
     }
 
@@ -10086,13 +10085,12 @@ bool DRW_LWPolyline::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_
     if (!finite(parsedExtPoint) || !std::isfinite(parsedWidth)
         || !std::isfinite(parsedElevation) || !std::isfinite(parsedThickness)
         || !std::all_of(parsedVertices.begin(), parsedVertices.end(),
-                         [](const std::shared_ptr<DRW_Vertex2D>& point) {
-                             return point != nullptr
-                                 && std::isfinite(point->x)
-                                 && std::isfinite(point->y)
-                                 && std::isfinite(point->bulge)
-                                 && std::isfinite(point->stawidth)
-                                 && std::isfinite(point->endwidth);
+                         [](const DRW_Vertex2D& point) {
+                             return std::isfinite(point.x)
+                                 && std::isfinite(point.y)
+                                 && std::isfinite(point.bulge)
+                                 && std::isfinite(point.stawidth)
+                                 && std::isfinite(point.endwidth);
                          }))
         return fail();
 
@@ -13605,7 +13603,7 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
                     && spline->controllist.size()
                         >= static_cast<std::size_t>(m_dxfSplineControlCountExpected)))
                 return false;
-            spline->controllist.push_back(std::make_shared<DRW_Coord>(reader->getDouble(), 0.0, 0.0));
+            spline->controllist.emplace_back(reader->getDouble(), 0.0, 0.0);
             break;
         }
         if (pt) pt->basePoint.x = reader->getDouble();
@@ -13631,7 +13629,7 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         break;
     case 20:
         if (spline && !spline->controllist.empty()) {
-            spline->controllist.back()->y = reader->getDouble();
+            spline->controllist.back().y = reader->getDouble();
             break;
         }
         if (pt) pt->basePoint.y = reader->getDouble();
@@ -13652,7 +13650,7 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
                     && spline->fitlist.size()
                         >= static_cast<std::size_t>(m_dxfSplineFitCountExpected)))
                 return false;
-            spline->fitlist.push_back(std::make_shared<DRW_Coord>(reader->getDouble(), 0.0, 0.0));
+            spline->fitlist.emplace_back(reader->getDouble(), 0.0, 0.0);
             break;
         }
         if (line) line->secPoint.x = reader->getDouble();
@@ -13660,7 +13658,7 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         break;
     case 21:
         if (spline && !spline->fitlist.empty()) {
-            spline->fitlist.back()->y = reader->getDouble();
+            spline->fitlist.back().y = reader->getDouble();
             break;
         }
         if (line) line->secPoint.y = reader->getDouble();
@@ -14173,11 +14171,7 @@ bool DRW_MPolygon::polylineLoop(const DRW_HatchLoop& loop, DRW_LWPolyline& out) 
         const DRW_LWPolyline* pl = dynamic_cast<const DRW_LWPolyline*>(loop.objlist.at(0).get());
         if (pl == nullptr)
             return false;
-        for (const std::shared_ptr<DRW_Vertex2D>& v : pl->vertlist) {
-            if (!v)
-                return false;
-            out.vertlist.push_back(std::make_shared<DRW_Vertex2D>(*v));
-        }
+        out.vertlist.insert(out.vertlist.end(), pl->vertlist.begin(), pl->vertlist.end());
         out.flags = (pl->flags & 1) ? 1 : 0;
         return !out.vertlist.empty();
     }
@@ -14268,10 +14262,10 @@ bool DRW_MPolygon::polylineLoop(const DRW_HatchLoop& loop, DRW_LWPolyline& out) 
             return false;
     }
     for (const Seg& s : segs) {
-        auto v = std::make_shared<DRW_Vertex2D>();
-        v->x = s.p.x;
-        v->y = s.p.y;
-        v->bulge = s.bulge;
+        DRW_Vertex2D v;
+        v.x = s.p.x;
+        v.y = s.p.y;
+        v.bulge = s.bulge;
         out.vertlist.push_back(v);
     }
     return !out.vertlist.empty();
@@ -14549,10 +14543,6 @@ bool validateDwgHatchData(const DRW_Hatch& hatch) {
                 dynamic_cast<const DRW_LWPolyline*>(loop->objlist.front().get());
             if (!polyline || polyline->vertlist.size() > static_cast<std::size_t>(kMaxHatchItems))
                 return false;
-            for (const auto& vertex : polyline->vertlist) {
-                if (!vertex)
-                    return false;
-            }
             continue;
         }
 
@@ -14568,14 +14558,6 @@ bool validateDwgHatchData(const DRW_Hatch& hatch) {
                 || spline->controllist.size() > static_cast<std::size_t>(kMaxHatchItems)
                 || spline->fitlist.size() > static_cast<std::size_t>(kMaxHatchItems))
                 return false;
-            for (const auto& point : spline->controllist) {
-                if (!point)
-                    return false;
-            }
-            for (const auto& point : spline->fitlist) {
-                if (!point)
-                    return false;
-            }
         }
     }
 
@@ -14630,16 +14612,16 @@ bool DRW_MPolygon::encodeDwg(DRW::Version version, dwgBufferW *buf,
         const bool closed = (polyline.flags & 1) != 0;
         bool asBulge = false;
         for (const auto& v : polyline.vertlist) {
-            if (v && v->bulge != 0.0) { asBulge = true; break; }
+            if (v.bulge != 0.0) { asBulge = true; break; }
         }
         buf->putBit(static_cast<std::uint8_t>(closed));
         buf->putBit(static_cast<std::uint8_t>(asBulge));
         buf->putBitLong(static_cast<std::int32_t>(polyline.vertlist.size()));
         for (const auto& v : polyline.vertlist) {
-            buf->putRawDouble(v->x);
-            buf->putRawDouble(v->y);
+            buf->putRawDouble(v.x);
+            buf->putRawDouble(v.y);
             if (asBulge)
-                buf->putBitDouble(v->bulge);
+                buf->putBitDouble(v.bulge);
         }
     }
 
@@ -14818,8 +14800,7 @@ bool DRW_Hatch::parseDwgBoundaryData(DRW::Version version, dwgBuffer *buf,
                                 || !std::isfinite(control.z))
                                 return false;
                         }
-                        parsedSpline.controllist.push_back(
-                            std::make_shared<DRW_Coord>(control));
+                        parsedSpline.controllist.push_back(control);
                     }
                     if (version > DRW::AC1021) { //2010+
                         std::uint32_t fitCount = 0;
@@ -14843,8 +14824,7 @@ bool DRW_Hatch::parseDwgBoundaryData(DRW::Version version, dwgBuffer *buf,
                                     || !std::isfinite(fit.x)
                                     || !std::isfinite(fit.y))
                                     return false;
-                                parsedSpline.fitlist.push_back(
-                                    std::make_shared<DRW_Coord>(fit));
+                                parsedSpline.fitlist.push_back(fit);
                             }
                             if (!readBounded2RawDouble(*buf, bodyEndBit,
                                                        parsedSpline.tgStart)
@@ -15171,15 +15151,15 @@ bool DRW_Hatch::encodeDwgBoundaryData(DRW::Version version, dwgBufferW *buf,
                     for (double k : sp->knotslist)
                         buf->putBitDouble(k);
                     for (const auto& cp : sp->controllist) {
-                        DRW_Coord c2{cp->x, cp->y, 0.0};
+                        DRW_Coord c2{cp.x, cp.y, 0.0};
                         buf->put2RawDouble(c2);
                         if (isRational)
-                            buf->putBitDouble(cp->z);
+                            buf->putBitDouble(cp.z);
                     }
                     if (version > DRW::AC1021) {
                         buf->putBitLong(static_cast<std::int32_t>(sp->fitlist.size()));
                         for (const auto& fp : sp->fitlist) {
-                            DRW_Coord f2{fp->x, fp->y, 0.0};
+                            DRW_Coord f2{fp.x, fp.y, 0.0};
                             buf->put2RawDouble(f2);
                         }
                         buf->put2RawDouble(sp->tgStart);
@@ -15198,16 +15178,16 @@ bool DRW_Hatch::encodeDwgBoundaryData(DRW::Version version, dwgBufferW *buf,
 
             bool asBulge = false;
             for (const auto& v : pl->vertlist)
-                if (v->bulge != 0.0) { asBulge = true; break; }
+                if (v.bulge != 0.0) { asBulge = true; break; }
 
             buf->putBit(static_cast<std::uint8_t>(asBulge));
             buf->putBit(static_cast<std::uint8_t>(pl->flags & 1));
             buf->putBitLong(static_cast<std::int32_t>(pl->vertlist.size()));
             for (const auto& v : pl->vertlist) {
-                buf->putRawDouble(v->x);
-                buf->putRawDouble(v->y);
+                buf->putRawDouble(v.x);
+                buf->putRawDouble(v.y);
                 if (asBulge)
-                    buf->putBitDouble(v->bulge);
+                    buf->putBitDouble(v.bulge);
             }
         }
 
@@ -15346,8 +15326,8 @@ bool DRW_Spline::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
             || (m_dxfControlCountSeen
                 && controllist.size() >= static_cast<std::size_t>(ncontrol)))
             return false;
-        controlpoint = std::make_shared<DRW_Coord>();
-        controllist.push_back(controlpoint);
+        controllist.emplace_back();
+        controlpoint = &controllist.back();  // valid until the next point is added
         controlpoint->x = reader->getDouble();
         break; }
     case 20:
@@ -15363,8 +15343,8 @@ bool DRW_Spline::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
             || (m_dxfFitCountSeen
                 && fitlist.size() >= static_cast<std::size_t>(nfit)))
             return false;
-        fitpoint = std::make_shared<DRW_Coord>();
-        fitlist.push_back(fitpoint);
+        fitlist.emplace_back();
+        fitpoint = &fitlist.back();  // valid until the next point is added
         fitpoint->x = reader->getDouble();
         break; }
     case 21:
@@ -15423,7 +15403,7 @@ bool DRW_Spline::validatePayloadFields(bool allowMixedLists) const {
         return validCount(points.size())
             && std::all_of(points.cbegin(), points.cend(),
                            [&finiteCoord](const auto& point) {
-                               return point != nullptr && finiteCoord(*point);
+                               return finiteCoord(point);
                            });
     };
 
@@ -15568,8 +15548,8 @@ void DRW_Spline::resetDwgState() {
     weightlist.clear();
     controllist.clear();
     fitlist.clear();
-    controlpoint.reset();
-    fitpoint.reset();
+    controlpoint = nullptr;
+    fitpoint = nullptr;
     m_dxfDegreeSeen = false;
     m_dxfKnotCountSeen = false;
     m_dxfControlCountSeen = false;
@@ -15732,8 +15712,8 @@ bool DRW_Spline::parseDwgSplineBody(DRW::Version version, dwgBuffer *buf){
 
     std::vector<double> parsedKnots;
     std::vector<double> parsedWeights;
-    std::vector<std::shared_ptr<DRW_Coord>> parsedControls;
-    std::vector<std::shared_ptr<DRW_Coord>> parsedFits;
+    std::vector<DRW_Coord> parsedControls;
+    std::vector<DRW_Coord> parsedFits;
     std::uint64_t knotBits = 0;
     std::uint64_t fitBits = 0;
     std::uint64_t requiredBits = 0;
@@ -15769,7 +15749,7 @@ bool DRW_Spline::parseDwgSplineBody(DRW::Version version, dwgBuffer *buf){
             || !std::isfinite(control.y)
             || !std::isfinite(control.z))
             return false;
-        parsedControls.push_back(std::make_shared<DRW_Coord>(control));
+        parsedControls.push_back(control);
         if (weight) {
             //per-control-point weight; required for hyperbola/parabola
             //conic detection in consumers (e.g. LibreCAD addSpline)
@@ -15791,7 +15771,7 @@ bool DRW_Spline::parseDwgSplineBody(DRW::Version version, dwgBuffer *buf){
             || !std::isfinite(fit.y)
             || !std::isfinite(fit.z))
             return false;
-        parsedFits.push_back(std::make_shared<DRW_Coord>(fit));
+        parsedFits.push_back(fit);
     }
 
     if (DRW_DBGGL == DRW_dbg::Level::Debug) {
@@ -15801,11 +15781,11 @@ bool DRW_Spline::parseDwgSplineBody(DRW::Version version, dwgBuffer *buf){
         }
         DRW_DBG("\ncontrol point list: ");
         for (auto const& v: parsedControls) {
-            DRW_DBG("\n"); DRW_DBGPT(v->x, v->y, v->z);
+            DRW_DBG("\n"); DRW_DBGPT(v.x, v.y, v.z);
         }
         DRW_DBG("\nfit point list: ");
         for (auto const& v: parsedFits) {
-            DRW_DBG("\n"); DRW_DBGPT(v->x, v->y, v->z);
+            DRW_DBG("\n"); DRW_DBGPT(v.x, v.y, v.z);
         }
     }
 
