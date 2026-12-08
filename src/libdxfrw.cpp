@@ -8250,8 +8250,10 @@ bool dxfRW::processClasses() {
             || !hasWasaProxyFlag || !hasEntityFlag
             || (reader->getSourceVersion() > DRW::AC1015
                 && !hasInstanceCount)) {
-            DRW_DBG("malformed CLASS record: missing required group\n");
-            return false;
+            // The CLASSES section is metadata that entity reading does not
+            // depend on, so skip the record rather than aborting the read.
+            DRW_DBG("malformed CLASS record: missing required group - skipped\n");
+            return true;
         }
         if (pendingClasses.size() >= DRW::kMaxDxfClasses)
             return false;
