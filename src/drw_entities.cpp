@@ -5130,7 +5130,7 @@ bool DRW_Circle::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t 
     buf->putBitDouble(basePoint.x);
     buf->putBitDouble(basePoint.y);
     buf->putBitDouble(basePoint.z);
-    buf->putBitDouble(radious);
+    buf->putBitDouble(radius);
     buf->putThickness(thickness, /*b_R2000_style=*/true);
     buf->putExtrusion(extPoint, /*b_R2000_style=*/true);
 
@@ -5678,7 +5678,7 @@ bool DRW_Arc::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t bs,
     buf->putBitDouble(basePoint.x);
     buf->putBitDouble(basePoint.y);
     buf->putBitDouble(basePoint.z);
-    buf->putBitDouble(radious);
+    buf->putBitDouble(radius);
     buf->putThickness(thickness, /*b_R2000_style=*/true);
     buf->putExtrusion(extPoint, /*b_R2000_style=*/true);
     buf->putBitDouble(staangle);
@@ -5829,7 +5829,7 @@ void DRW_Circle::applyExtrusion(){
 bool DRW_Circle::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
     switch (code) {
     case 40:
-        radious = reader->getDouble();
+        radius = reader->getDouble();
         break;
     default:
         return DRW_Point::parseCode(code, reader);
@@ -5840,12 +5840,12 @@ bool DRW_Circle::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
 
 void DRW_Circle::resetDwgState() {
     DRW_Point::resetDwgState();
-    radious = 0.0;
+    radius = 0.0;
 }
 
 bool DRW_Circle::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs){
     resetDwgState();
-    radious = 0.0;
+    radius = 0.0;
     dwgBuffer *sourceBuf = buf;
     auto fail = [this, sourceBuf]() {
         if (sourceBuf != nullptr)
@@ -5892,7 +5892,7 @@ bool DRW_Circle::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs
         return fail();
 
     basePoint = parsedCenter;
-    radious = parsedRadius;
+    radius = parsedRadius;
     thickness = parsedThickness;
     extPoint = parsedExtrusion;
     *sourceBuf = handleProbe;
@@ -5936,7 +5936,7 @@ bool DRW_Arc::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
 
 bool DRW_Arc::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs){
     DRW_Circle::resetDwgState();
-    radious = 0.0;
+    radius = 0.0;
     staangle = 0.0;
     endangle = 0.0;
     isccw = 1;
@@ -5995,7 +5995,7 @@ bool DRW_Arc::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs){
         return fail();
 
     basePoint = parsedCenter;
-    radious = parsedRadius;
+    radius = parsedRadius;
     thickness = parsedThickness;
     extPoint = parsedExtrusion;
     staangle = parsedStartAngle;
@@ -13689,7 +13689,7 @@ bool DRW_Hatch::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
             spline->knotslist.push_back(reader->getDouble());
             break;
         }
-        if (arc) arc->radious = reader->getDouble();
+        if (arc) arc->radius = reader->getDouble();
         else if (ellipse) ellipse->ratio = reader->getDouble();
         break;
     case 41:
@@ -14234,8 +14234,8 @@ bool DRW_MPolygon::polylineLoop(const DRW_HatchLoop& loop, DRW_LWPolyline& out) 
             const double sign = ccw ? +1.0 : -1.0;
             if (std::fabs(sweep - 2.0 * M_PI) < 1e-12) {
                 // Represent a full circle as two half-sweep bulges.
-                DRW_Coord ps{a->basePoint.x + a->radious * std::cos(s),
-                             a->basePoint.y + a->radious * std::sin(s),
+                DRW_Coord ps{a->basePoint.x + a->radius * std::cos(s),
+                             a->basePoint.y + a->radius * std::sin(s),
                              0.0};
                 DRW_Coord mid{2.0 * a->basePoint.x - ps.x,
                               2.0 * a->basePoint.y - ps.y, 0.0};
@@ -14244,11 +14244,11 @@ bool DRW_MPolygon::polylineLoop(const DRW_HatchLoop& loop, DRW_LWPolyline& out) 
                 track(ps);
                 track(mid);
             } else {
-                DRW_Coord ps{a->basePoint.x + a->radious * std::cos(s),
-                             a->basePoint.y + a->radious * std::sin(s),
+                DRW_Coord ps{a->basePoint.x + a->radius * std::cos(s),
+                             a->basePoint.y + a->radius * std::sin(s),
                              0.0};
-                DRW_Coord qs{a->basePoint.x + a->radious * std::cos(t),
-                             a->basePoint.y + a->radious * std::sin(t),
+                DRW_Coord qs{a->basePoint.x + a->radius * std::cos(t),
+                             a->basePoint.y + a->radius * std::sin(t),
                              0.0};
                 segs.push_back({ps, qs, sign * std::tan(sweep / 4.0)});
                 track(ps);
@@ -14740,7 +14740,7 @@ bool DRW_Hatch::parseDwgBoundaryData(DRW::Version version, dwgBuffer *buf,
                         return false;
                     addArc();
                     arc->basePoint = basePoint;
-                    arc->radious = radius;
+                    arc->radius = radius;
                     arc->staangle = startAngle;
                     arc->endangle = endAngle;
                     arc->isccw = isCcw;
@@ -15147,7 +15147,7 @@ bool DRW_Hatch::encodeDwgBoundaryData(DRW::Version version, dwgBufferW *buf,
                 } else if (const auto* arc = dynamic_cast<const DRW_Arc*>(seg.get())) {
                     buf->putRawChar8(2);  // circular arc
                     buf->put2RawDouble(arc->basePoint);
-                    buf->putBitDouble(arc->radious);
+                    buf->putBitDouble(arc->radius);
                     buf->putBitDouble(arc->staangle);
                     buf->putBitDouble(arc->endangle);
                     buf->putBit(static_cast<std::uint8_t>(arc->isccw));

@@ -123,11 +123,11 @@ bool dwgReaderR1_40::readEntity(DRW_Interface& intfa, std::uint32_t& cursor) {
         intfa.addPoint(e); break; }
     case T_CIRCLE: {
         if (!bound(24)) { ok = false; break; }
-        DRW_Circle e; e.basePoint = p2(); e.radious = rd();
+        DRW_Circle e; e.basePoint = p2(); e.radius = rd();
         intfa.addCircle(e); break; }
     case T_ARC: {
         if (!bound(40)) { ok = false; break; }
-        DRW_Arc e; e.basePoint = p2(); e.radious = rd();
+        DRW_Arc e; e.basePoint = p2(); e.radius = rd();
         e.staangle = rd(); e.endangle = rd();
         intfa.addArc(e); break; }
     case T_TEXT: {

@@ -266,7 +266,7 @@ void doArc3p(const std::uint8_t *p, std::size_t n, DecodeContext& context,
     if (!circumcenter2d(p1, p2, p3, cx, cy)) return; // collinear → emit nothing
     DRW_Arc e;
     e.basePoint = DRW_Coord(cx, cy, 0.0);
-    e.radious = std::hypot(p1.x - cx, p1.y - cy);
+    e.radius = std::hypot(p1.x - cx, p1.y - cy);
     e.staangle = std::atan2(p1.y - cy, p1.x - cx); // RADIANS (DRW_Arc native), start = p1
     e.endangle = std::atan2(p3.y - cy, p3.x - cx); // end = p3 (CCW, no swap)
     e.extPoint = DRW_Coord(0, 0, 1);
@@ -289,7 +289,7 @@ void doCircle3p(const std::uint8_t *p, std::size_t n, DecodeContext& context,
     if (!circumcenter2d(p1, p2, p3, cx, cy)) return;
     DRW_Circle e;
     e.basePoint = DRW_Coord(cx, cy, 0.0);
-    e.radious = std::hypot(p1.x - cx, p1.y - cy);
+    e.radius = std::hypot(p1.x - cx, p1.y - cy);
     e.extPoint = DRW_Coord(0, 0, 1);
     applyAttribs(e, parent, st);
     (void)context.emit(e, &DRW_ProxyGraphicSink::addCircle);
@@ -306,7 +306,7 @@ void doCircle(const std::uint8_t *p, std::size_t n, DecodeContext& context,
     bs.readVertex();
     if (bs.bad) return;
     e.basePoint = xfPoint(xf, centre);
-    e.radious = radius * xfScale(xf);
+    e.radius = radius * xfScale(xf);
     e.extPoint = DRW_Coord(0, 0, 1);
     applyAttribs(e, parent, st);
     (void)context.emit(e, &DRW_ProxyGraphicSink::addCircle);
@@ -324,7 +324,7 @@ void doArc(const std::uint8_t *p, std::size_t n, DecodeContext& context,
     double sweep = bs.readDouble();     // radians
     if (bs.bad) return;
     e.basePoint = xfPoint(xf, centre);
-    e.radious = radius * xfScale(xf);
+    e.radius = radius * xfScale(xf);
     // Planar case: start angle from the start vector, end = start + sweep.
     // The sweep is preserved under a rotation/uniform scale (the only kinds the
     // corpus carries); a mirroring matrix would additionally flip its sign.

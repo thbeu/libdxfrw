@@ -602,7 +602,7 @@ protected:
     [[nodiscard]] virtual bool encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t bs=0, dwgBufferW *strBuf=nullptr, dwgBufferW *handleBuf=nullptr) override;
 
 public:
-    double radious = 0.0;           /*!< radius, code 40 */
+    double radius = 0.0;           /*!< radius, code 40 */
 };
 
 //! Class to handle arc entity
@@ -623,7 +623,7 @@ public:
     //! center point in OCS
     const DRW_Coord & center() { return basePoint; }
     //! the radius of the circle
-    double radius() { return radious; }
+    double getRadius() { return radius; }
     //! start angle in radians
     double startAngle() { return staangle; }
     //! end angle in radians
