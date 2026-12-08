@@ -19465,7 +19465,10 @@ bool DRW_Dimension::parseDwgDimensionHandles(DRW::Version version,
     dwgHandle parsedDimStyle;
     dwgHandle parsedBlock;
     if (!readBoundedDwgHandle(probe, handleEndBit, 0, false, parsedDimStyle)
-        || !readBoundedDwgHandle(probe, handleEndBit, 0, false, parsedBlock))
+        // The anonymous *D block may be referenced with a relative handle
+        // code (0x06/0x08/0x0A/0x0C).
+        || !readBoundedDwgHandle(probe, handleEndBit, handle, true,
+                                 parsedBlock))
         return false;
     dimStyleH = parsedDimStyle;
     blockH = parsedBlock;

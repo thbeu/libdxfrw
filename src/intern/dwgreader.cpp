@@ -10685,6 +10685,7 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
         DRW_DimOrdinate e;
         if (entryParse(e, buff, bs, ret)) {
           e.style = findTableName(DRW::DIMSTYLE, e.dimStyleH.ref);
+          e.setName(findTableName(DRW::BLOCK_RECORD, e.blockH.ref));
           output.appendValue(e, &DRW_Interface::addDimOrdinate);
         }
         break;
@@ -10693,6 +10694,7 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
         DRW_DimLinear e;
         if (entryParse(e, buff, bs, ret)) {
           e.style = findTableName(DRW::DIMSTYLE, e.dimStyleH.ref);
+          e.setName(findTableName(DRW::BLOCK_RECORD, e.blockH.ref));
           output.appendValue(e, &DRW_Interface::addDimLinear);
         }
         break;
@@ -10701,6 +10703,7 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
         DRW_DimAligned e;
         if (entryParse(e, buff, bs, ret)) {
           e.style = findTableName(DRW::DIMSTYLE, e.dimStyleH.ref);
+          e.setName(findTableName(DRW::BLOCK_RECORD, e.blockH.ref));
           output.appendValue(e, &DRW_Interface::addDimAlign);
         }
         break;
@@ -10709,6 +10712,7 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
         DRW_DimAngular3p e;
         if (entryParse(e, buff, bs, ret)) {
           e.style = findTableName(DRW::DIMSTYLE, e.dimStyleH.ref);
+          e.setName(findTableName(DRW::BLOCK_RECORD, e.blockH.ref));
           output.appendValue(e, &DRW_Interface::addDimAngular3P);
         }
         break;
@@ -10717,6 +10721,7 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
         DRW_DimAngular e;
         if (entryParse(e, buff, bs, ret)) {
           e.style = findTableName(DRW::DIMSTYLE, e.dimStyleH.ref);
+          e.setName(findTableName(DRW::BLOCK_RECORD, e.blockH.ref));
           output.appendValue(e, &DRW_Interface::addDimAngular);
         }
         break;
@@ -10725,6 +10730,7 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
         DRW_DimRadial e;
         if (entryParse(e, buff, bs, ret)) {
           e.style = findTableName(DRW::DIMSTYLE, e.dimStyleH.ref);
+          e.setName(findTableName(DRW::BLOCK_RECORD, e.blockH.ref));
           output.appendValue(e, &DRW_Interface::addDimRadial);
         }
         break;
@@ -10733,6 +10739,7 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
         DRW_DimDiametric e;
         if (entryParse(e, buff, bs, ret)) {
           e.style = findTableName(DRW::DIMSTYLE, e.dimStyleH.ref);
+          e.setName(findTableName(DRW::BLOCK_RECORD, e.blockH.ref));
           output.appendValue(e, &DRW_Interface::addDimDiametric);
         }
         break;
