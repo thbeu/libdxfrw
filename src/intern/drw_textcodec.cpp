@@ -521,6 +521,7 @@ std::string DRW_ConvDBCSTable::toUtf8(std::string_view s) {
             // stepping past the end.
         } else {//2 bytes
             ++it;
+            if (it == s.end()) break;
             int code = (c << 8) | static_cast<unsigned char >(*it);
             int sta = leadTable[c-0x81];
             int end = leadTable[c-0x80];
@@ -620,6 +621,7 @@ std::string DRW_Conv932Table::toUtf8(std::string_view s) {
             // Trailing lead byte with no trail byte; see DRW_ConvDBCSTable.
         } else {//2 bytes
             ++it;
+            if (it == s.end()) break;
             int code = (c << 8) | static_cast<unsigned char>(*it);
             int sta=0;
             int end=0;
