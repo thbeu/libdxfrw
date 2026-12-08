@@ -9233,7 +9233,9 @@ bool DRW_Insert::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs
                                        handleEndBit))
         return fail();
     dwgHandle parsedBlockRecH;
-    if (!readBoundedDwgHandle(handleProbe, handleEndBit, 0, false,
+    // The block record may be referenced with a relative handle code
+    // (0x06/0x08/0x0A/0x0C), e.g. by INSERTs of dynamic blocks.
+    if (!readBoundedDwgHandle(handleProbe, handleEndBit, handle, true,
                               parsedBlockRecH))
         return fail();
     dwgHandle parsedSeqendH;
@@ -9421,7 +9423,9 @@ bool DRW_Table::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
     if (!ret)
         return fail();
     dwgHandle parsedBlockRecH;
-    if (!readBoundedDwgHandle(hBuff, handleEndBit, 0, false,
+    // The block record may be referenced with a relative handle code
+    // (0x06/0x08/0x0A/0x0C), e.g. by INSERTs of dynamic blocks.
+    if (!readBoundedDwgHandle(hBuff, handleEndBit, handle, true,
                               parsedBlockRecH))
         return fail();
 

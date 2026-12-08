@@ -8039,6 +8039,33 @@ bool dwgReader::readDwgBlocks(DRW_Interface &intfa, dwgBuffer *dbuf,
     }
   }
 
+  // Name every block record from its BLOCK entity before any block is walked.
+  // Otherwise an INSERT inside block A that places block B, with A read
+  // before B, gets B's not yet completed record name (e.g. anonymous *U
+  // blocks of dynamic block references). Failures are left to the walk below.
+  for (const auto &item : blockRecordmap) {
+    DRW_Block_Record *bkr = item.second;
+    if (invalidOwnershipRecords.find(bkr) != invalidOwnershipRecords.end())
+      continue;
+    const auto mit = ObjectMap.find(bkr->block);
+    if (mit == ObjectMap.end())
+      continue;
+    DwgObjectFrame frame;
+    if (!frame.readAt(*dbuf, version, mit->second.loc))
+      continue;
+    auto &body = frame.body();
+    dwgBuffer buff(body.data(), body.size(), &decoder);
+    dwgBuffer typeBuffer = buff.forkIndependent();
+    if (typeBuffer.getObjType(version) != dwgType::BLOCK ||
+        !typeBuffer.isGood())
+      continue;
+    DRW_Block bk;
+    if (!parseBlock(bk, buff, frame.bodyBitSize()) ||
+        bk.handle != mit->second.handle || bk.handle != bkr->block)
+      continue;
+    bkr->name = bk.name;
+  }
+
   for (auto it = blockRecordmap.begin(); it != blockRecordmap.end(); ++it) {
     DRW_Block_Record *bkr = it->second;
     if (invalidOwnershipRecords.find(bkr) != invalidOwnershipRecords.end())
