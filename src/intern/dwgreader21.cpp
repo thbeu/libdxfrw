@@ -1133,8 +1133,9 @@ bool dwgReader21::readFileHeader() {
         DRW_DBG("\nSection name = "); DRW_DBG(secInfo.name); DRW_DBG("\n");
         if (secInfo.name.empty()) {
             // The only unnamed R2007 descriptor is the required empty
-            // section. It has no pages and terminates the map; any bytes
-            // after it are checked as zero padding below.
+            // section. It has no pages. It usually terminates the map, but
+            // some writers put it first, so the descriptors after it are
+            // read as well; trailing bytes are checked as zero padding below.
             if (sawEmptySection || SectionNameLength != 0
                 || secInfo.size != 0 || secInfo.pageCount != 0
                 || secInfo.encrypted != 0 || secInfo.compressed != 4)
@@ -1144,7 +1145,7 @@ bool dwgReader21::readFileHeader() {
                 return false;
             }
             sawEmptySection = true;
-            break;
+            continue;
         }
         const std::uint64_t pageCap = secInfo.maxSize != 0
             ? secInfo.maxSize : secInfo.size;
