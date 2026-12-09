@@ -14106,9 +14106,11 @@ bool DRW_Hatch::validateDxf() const {
     if (m_dxfLoopCountExpected >= 0
         && looplist.size() != static_cast<std::size_t>(m_dxfLoopCountExpected))
         return false;
+    // Some writers declare the pattern lines (78) of a predefined pattern
+    // without writing them. Keep the lines that are present.
     if (m_dxfPatternLineCountExpected >= 0
         && patternLines.size()
-            != static_cast<std::size_t>(m_dxfPatternLineCountExpected))
+            > static_cast<std::size_t>(m_dxfPatternLineCountExpected))
         return false;
     if (m_dxfGradientColorCountExpected >= 0
         && gradColors.size()
