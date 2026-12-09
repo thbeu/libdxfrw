@@ -187,6 +187,8 @@ bool dxfReader::readRec(int *codeData) {
     } while (true);
 
     *codeData = code;
+    m_lastCode = code;
+    ++m_recordCount;
 
     bool valueOk = true;
     switch (dxfValueKindForCode(code)) {

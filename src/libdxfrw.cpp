@@ -9041,6 +9041,26 @@ dxfRW::DxfEntityBoundary dxfRW::readEntityBoundary() {
     return setEntityBoundary(code);
 }
 
+// Recovers from an entity or object that failed to parse or validate: moves
+// the reader to the next group 0, so reading goes on with the next record and
+// only the broken one is lost. recordsBefore is the reader's record count when
+// the record's processing started. Binary DXF is not recovered, because the
+// stream position after a failed value is undefined there.
+bool dxfRW::skipFailedRecord(std::uint64_t recordsBefore) {
+    if (binFile)
+        return false;
+    DRW_DBG("dxfRW::skipFailedRecord: skipping "); DRW_DBG(nextentity);
+    DRW_DBG("\n");
+    const DxfEntityBoundary boundary =
+        reader->lastCode() == 0 && reader->recordCount() > recordsBefore
+            ? setEntityBoundary(0)
+            : consumeEntityFooter();
+    if (boundary == DxfEntityBoundary::Error)
+        return false;
+    error = DRW::BAD_NONE;
+    return true;
+}
+
 dxfRW::DxfEntityBoundary dxfRW::consumeEntityFooter() {
     int code;
     while (reader->readRec(&code)) {
@@ -9343,6 +9363,7 @@ bool dxfRW::processEntities(bool isblock) {
             return setError(DRW::BAD_READ_ENTITIES);
         }
 
+        const std::uint64_t recordsBefore = reader->recordCount();
         bool processed {false};
         if (dxfKeywordEquals(nextentity, "POINT")) {
             processed = processPoint();
@@ -9458,7 +9479,7 @@ bool dxfRW::processEntities(bool isblock) {
             // Slice A4: capture an unmodeled entity verbatim rather than dropping it.
             processed = processRawEntity();
         }
-        if (!processed)
+        if (!processed && !skipFailedRecord(recordsBefore))
             return error == DRW::BAD_NONE
                 ? setError(DRW::BAD_READ_ENTITIES)
                 : false;
@@ -11135,6 +11156,7 @@ bool dxfRW::processObjects() {
         }
 
         const std::string normalizedEntity = dxfSymbolNameKey(nextentity);
+        const std::uint64_t recordsBefore = reader->recordCount();
         bool processed {false};
         if (normalizedEntity == "ACDBDETAILVIEWSTYLE"
             || normalizedEntity == "DETAILVIEWSTYLE") {
@@ -11392,7 +11414,7 @@ bool dxfRW::processObjects() {
             //group codes verbatim for lossless re-emit instead of skipping.
             processed = processRawObject();
         }
-        if (!processed)
+        if (!processed && !skipFailedRecord(recordsBefore))
             return error == DRW::BAD_NONE
                 ? setError(DRW::BAD_READ_OBJECTS)
                 : false;

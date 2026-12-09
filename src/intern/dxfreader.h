@@ -37,6 +37,10 @@ public:
     }
     virtual ~dxfReader() = default;
     bool readRec(int *code);
+    //! Group code of the last record read, -1 before the first one.
+    int lastCode() const { return m_lastCode; }
+    //! Number of records read so far.
+    std::uint64_t recordCount() const { return m_recordCount; }
 
     std::string getString() {return strData;}
     const std::string& getRawValue() const { return rawData; }
@@ -107,6 +111,8 @@ private:
     std::unordered_set<std::uint64_t> m_selfHandles;
     std::uint64_t m_currentSelfHandle {0};
     bool m_currentSelfHandleRegistered {false};
+    int m_lastCode {-1};
+    std::uint64_t m_recordCount {0};
 };
 
 class dxfReaderBinary : public dxfReader {

@@ -457,6 +457,7 @@ private:
     bool acceptEntityCallbackBoundary() const;
     bool acceptObjectBoundary(int code);
     DxfEntityBoundary consumeEntityFooter();
+    bool skipFailedRecord(std::uint64_t recordsBefore);
 
     bool processLType();
     bool processLayer();
