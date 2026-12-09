@@ -18,11 +18,13 @@
 #include "drw_reserve.h"
 
 bool DwgObjectFrame::readAt(dwgBuffer& buffer, DRW::Version version,
-                            std::uint64_t offset) {
+                            std::uint64_t offset, BodyMode mode) {
     m_offset = offset;
     m_objectDataBitSize = 0;
     m_handleStreamBitSize = 0;
     m_body.clear();
+    m_bodyView = nullptr;
+    m_bodyViewSize = 0;
 
     const auto restoreFrameCursor = [&]() {
         // Keep malformed probes non-poisoning, but honor the frame-reader
@@ -36,6 +38,8 @@ bool DwgObjectFrame::readAt(dwgBuffer& buffer, DRW::Version version,
         m_objectDataBitSize = 0;
         m_handleStreamBitSize = 0;
         m_body.clear();
+        m_bodyView = nullptr;
+        m_bodyViewSize = 0;
         restoreFrameCursor();
         return false;
     };
@@ -92,12 +96,23 @@ bool DwgObjectFrame::readAt(dwgBuffer& buffer, DRW::Version version,
         return fail();
     }
 
-    if (bodySize > static_cast<std::uint64_t>(std::numeric_limits<int>::max())
-        || !DRW::resize(m_body, static_cast<int>(bodySize))) {
+    if (bodySize > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
         return fail();
-    }
-    if (!probe.getBytes(m_body.data(), bodySize)) {
-        return fail();
+    const std::uint8_t *view = mode == BodyMode::View && probe.getBitPos() == 0
+        ? buffer.directPointer(bodyStart, bodySize) : nullptr;
+    if (view != nullptr) {
+        // Skip the body on the probe instead of copying it.
+        if (!probe.setPosition(bodyEnd))
+            return fail();
+        m_bodyView = view;
+        m_bodyViewSize = static_cast<std::size_t>(bodySize);
+    } else {
+        if (!DRW::resize(m_body, static_cast<int>(bodySize))) {
+            return fail();
+        }
+        if (!probe.getBytes(m_body.data(), bodySize)) {
+            return fail();
+        }
     }
 
     const std::uint16_t storedCrc = probe.getRawShort16();

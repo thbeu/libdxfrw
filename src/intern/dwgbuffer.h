@@ -17,6 +17,7 @@
 #include <sstream>
 #include <limits>
 #include <memory>
+#include <variant>
 #include "../drw_base.h"
 #include "dwgutil.h"
 
@@ -33,7 +34,9 @@ public:
     virtual std::uint64_t getPos() const = 0;
     virtual bool setPos(std::uint64_t p) = 0;
     virtual bool good() const = 0;
-    virtual dwgBasicStream* clone() const = 0;
+    //! Restore a position and good state previously read with getPos() and
+    //! good(). Used by dwgBuffer::restoreCursor; never allocates.
+    virtual void restoreState(std::uint64_t p, bool ok) = 0;
     //! Direct read-only pointer to [pos, pos+n) in the underlying buffer, for
     //! streams that are already fully in memory -- lets a caller (crc8/crc32)
     //! fold over the bytes in place instead of seeking + copying into a
@@ -70,13 +73,7 @@ public:
     std::uint64_t getPos() const override{return pos;}
     bool setPos(std::uint64_t p) override;
     bool good() const override{return isOk;}
-    dwgBasicStream* clone() const override {
-        auto *copy = new dwgFileStream(stream);
-        copy->sz = sz;
-        copy->pos = pos;
-        copy->isOk = isOk;
-        return copy;
-    }
+    void restoreState(std::uint64_t p, bool ok) override {pos = p; isOk = ok;}
 private:
     std::ifstream *stream{nullptr};
     std::uint64_t sz{0};
@@ -95,12 +92,7 @@ public:
     std::uint64_t getPos() const override {return pos;}
     bool setPos(std::uint64_t p) override;
     bool good() const override {return isOk;}
-    dwgBasicStream* clone() const override {
-        auto *copy = new dwgCharStream(stream, sz);
-        copy->pos = pos;
-        copy->isOk = isOk;
-        return copy;
-    }
+    void restoreState(std::uint64_t p, bool ok) override {pos = p; isOk = ok;}
     const std::uint8_t* directPointer(std::uint64_t p, std::uint64_t n) const override {
         return (stream != nullptr && n <= sz && p <= sz - n)
             ? stream + p : nullptr;
@@ -122,8 +114,38 @@ public:
     //! Use for bounded speculative reads that must not poison the publishing
     //! cursor when a probe reaches a truncated field.
     [[nodiscard]] dwgBuffer forkIndependent() const;
+    //! Allocation-free snapshot of the read cursor, including the stream
+    //! state and the value of the shared invalid-state flag.
+    struct Cursor {
+        std::uint64_t streamPos{0};
+        std::uint8_t currByte{0};
+        std::uint8_t bitPos{0};
+        bool streamGood{true};
+        bool invalid{false};
+    };
+    //! Save the cursor for a speculative read on this buffer. Cheaper than
+    //! forkIndependent() because nothing is copied or allocated.
+    [[nodiscard]] Cursor saveCursor() const {
+        return Cursor{filestr->getPos(), currByte, bitPos, filestr->good(),
+                      *invalidState};
+    }
+    //! Undo a speculative read: restore the cursor and the invalid-state
+    //! flag to the values saved by saveCursor(). Buffers sharing the flag
+    //! cannot observe the intermediate state because reads are synchronous.
+    void restoreCursor(const Cursor& cursor) {
+        filestr->restoreState(cursor.streamPos, cursor.streamGood);
+        currByte = cursor.currByte;
+        bitPos = cursor.bitPos;
+        *invalidState = cursor.invalid;
+    }
     virtual ~dwgBuffer() = default;
     std::uint64_t size() const {return filestr->size();}
+    //! Read-only pointer to bytes [pos, pos+n) of an in-memory buffer, or
+    //! nullptr for file-backed buffers and out-of-range requests. Does not
+    //! move the cursor.
+    const std::uint8_t* directPointer(std::uint64_t pos, std::uint64_t n) const {
+        return filestr->directPointer(pos, n);
+    }
     bool setPosition(std::uint64_t pos);
     std::uint64_t getPosition() const;
     void resetPosition(){setPosition(0); setBitPos(0);}
@@ -262,7 +284,13 @@ public:
     std::uint32_t lastEnColorAlphaRaw{0};
 
 private:
-    std::unique_ptr<dwgBasicStream> filestr;
+    //! The stream is stored inline, so copying a dwgBuffer (cursor forks,
+    //! probes and assignments) does not allocate. filestr points at the
+    //! active alternative and is re-bound after every copy.
+    using StreamStorage = std::variant<dwgCharStream, dwgFileStream>;
+    static dwgBasicStream* activeStream(StreamStorage& storage);
+    StreamStorage streamStorage;
+    dwgBasicStream* filestr{nullptr};
     std::uint64_t maxSize{0};
     std::uint8_t currByte{0};
     std::uint8_t bitPos{0};

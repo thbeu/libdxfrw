@@ -365,17 +365,28 @@ bool copyDwgBitRange(const dwgBuffer& source, std::uint64_t startBit,
         || (copy.getBytes(data.data(), data.size()) && copy.isGood());
 }
 
+// Read the next 1, 2 or 3 bits without moving the cursor. The cursor and
+// its shared invalid-state flag are restored, so a failed peek leaves no
+// trace. This replaces a forkIndependent() probe without heap allocations.
+bool peekDwgBits(dwgBuffer& buffer, int count, std::uint8_t& value) {
+    const dwgBuffer::Cursor start = buffer.saveCursor();
+    value = count == 1 ? buffer.getBit()
+        : count == 2 ? buffer.get2Bits() : buffer.get3Bits();
+    const bool good = buffer.isGood();
+    buffer.restoreCursor(start);
+    return good;
+}
+
 bool readBoundedBitShort(dwgBuffer& buffer, std::uint64_t endBit,
                          std::uint16_t& value) {
     if (!proxyEntityHasBits(buffer, endBit, 2))
         return false;
 
     // BS has a two-bit selector followed by either no payload, one byte, or
-    // two bytes. Probe the selector on an independent cursor before touching
-    // the publishing cursor, so a frame boundary is checked exactly.
-    dwgBuffer probe = buffer.forkIndependent();
-    const std::uint8_t selector = probe.get2Bits();
-    if (!probe.isGood())
+    // two bytes. Peek at the selector before reading, so a frame boundary is
+    // checked exactly.
+    std::uint8_t selector = 0;
+    if (!peekDwgBits(buffer, 2, selector))
         return false;
     const std::uint64_t bits = selector == 0 ? 18
         : selector == 1 ? 10 : 2;
@@ -420,9 +431,8 @@ bool readBoundedBitLong(dwgBuffer& buffer, std::uint64_t endBit,
                         std::int32_t& value) {
     if (!proxyEntityHasBits(buffer, endBit, 2))
         return false;
-    dwgBuffer probe = buffer.forkIndependent();
-    const std::uint8_t selector = probe.get2Bits();
-    if (!probe.isGood())
+    std::uint8_t selector = 0;
+    if (!peekDwgBits(buffer, 2, selector))
         return false;
     const std::uint64_t bits = selector == 0 ? 34
         : selector == 1 ? 10 : 2;
@@ -436,10 +446,11 @@ bool readBoundedBitLongLong(dwgBuffer& buffer, std::uint64_t endBit,
                             std::uint64_t& value) {
     if (!proxyEntityHasBits(buffer, endBit, 3))
         return false;
-    dwgBuffer probe = buffer.forkIndependent();
-    const std::uint8_t byteCount = probe.get3Bits();
+    std::uint8_t byteCount = 0;
+    if (!peekDwgBits(buffer, 3, byteCount))
+        return false;
     const std::uint64_t bits = 3u + static_cast<std::uint64_t>(byteCount) * 8u;
-    if (!probe.isGood() || !proxyEntityHasBits(buffer, endBit, bits))
+    if (!proxyEntityHasBits(buffer, endBit, bits))
         return false;
     value = buffer.getBitLongLong();
     return buffer.isGood();
@@ -449,19 +460,19 @@ bool readBoundedBitDouble(dwgBuffer& buffer, std::uint64_t endBit,
                           double& value) {
     if (!proxyEntityHasBits(buffer, endBit, 2))
         return false;
-    dwgBuffer probe = buffer.forkIndependent();
-    const std::uint8_t selector = probe.get2Bits();
-    if (!probe.isGood())
+    std::uint8_t selector = 0;
+    if (!peekDwgBits(buffer, 2, selector))
         return false;
     const std::uint64_t bits = selector == 0 ? 66 : 2;
     if (!proxyEntityHasBits(buffer, endBit, bits))
         return false;
-    dwgBuffer candidate = buffer.forkIndependent();
-    const double parsed = candidate.getBitDouble();
-    if (!candidate.isGood() || currentDwgBit(&candidate) > endBit
-        || !std::isfinite(parsed))
+    const dwgBuffer::Cursor start = buffer.saveCursor();
+    const double parsed = buffer.getBitDouble();
+    if (!buffer.isGood() || currentDwgBit(&buffer) > endBit
+        || !std::isfinite(parsed)) {
+        buffer.restoreCursor(start);
         return false;
-    buffer = candidate;
+    }
     value = parsed;
     return true;
 }
@@ -525,13 +536,14 @@ bool skipTableBitDouble(dwgBuffer& buffer, std::uint64_t endBit) {
 
 bool readBounded3BitDouble(dwgBuffer& buffer, std::uint64_t endBit,
                            DRW_Coord& value) {
-    dwgBuffer probe = buffer.forkIndependent();
+    const dwgBuffer::Cursor start = buffer.saveCursor();
     DRW_Coord parsed;
-    if (!readBoundedBitDouble(probe, endBit, parsed.x)
-        || !readBoundedBitDouble(probe, endBit, parsed.y)
-        || !readBoundedBitDouble(probe, endBit, parsed.z))
+    if (!readBoundedBitDouble(buffer, endBit, parsed.x)
+        || !readBoundedBitDouble(buffer, endBit, parsed.y)
+        || !readBoundedBitDouble(buffer, endBit, parsed.z)) {
+        buffer.restoreCursor(start);
         return false;
-    buffer = probe;
+    }
     value = parsed;
     return true;
 }
@@ -549,11 +561,12 @@ bool readBoundedRawLong64(dwgBuffer& buffer, std::uint64_t endBit,
                           std::uint64_t& value) {
     if (!proxyEntityHasBits(buffer, endBit, 64))
         return false;
-    dwgBuffer probe = buffer.forkIndependent();
-    const std::uint64_t parsed = probe.getRawLong64();
-    if (!probe.isGood())
+    const dwgBuffer::Cursor start = buffer.saveCursor();
+    const std::uint64_t parsed = buffer.getRawLong64();
+    if (!buffer.isGood()) {
+        buffer.restoreCursor(start);
         return false;
-    buffer = probe;
+    }
     value = parsed;
     return true;
 }
@@ -562,15 +575,16 @@ bool readBounded2RawDouble(dwgBuffer& buffer, std::uint64_t endBit,
                            DRW_Coord& value) {
     if (!proxyEntityHasBits(buffer, endBit, 128))
         return false;
-    dwgBuffer probe = buffer.forkIndependent();
-    DRW_Coord parsed = probe.get2RawDouble();
-    if (!probe.isGood()
+    const dwgBuffer::Cursor start = buffer.saveCursor();
+    DRW_Coord parsed = buffer.get2RawDouble();
+    if (!buffer.isGood()
         || !std::isfinite(parsed.x)
         || !std::isfinite(parsed.y)
-        || !std::isfinite(parsed.z))
+        || !std::isfinite(parsed.z)) {
+        buffer.restoreCursor(start);
         return false;
+    }
     parsed.z = 0.0; // 2RD carries only X and Y; keep the unused component defined.
-    buffer = probe;
     value = parsed;
     return true;
 }
@@ -579,12 +593,13 @@ bool readBoundedRawDouble(dwgBuffer& buffer, std::uint64_t endBit,
                           double& value) {
     if (!proxyEntityHasBits(buffer, endBit, 64))
         return false;
-    dwgBuffer probe = buffer.forkIndependent();
-    const double parsed = probe.getRawDouble();
-    if (!probe.isGood() || currentDwgBit(&probe) > endBit
-        || !std::isfinite(parsed))
+    const dwgBuffer::Cursor start = buffer.saveCursor();
+    const double parsed = buffer.getRawDouble();
+    if (!buffer.isGood() || currentDwgBit(&buffer) > endBit
+        || !std::isfinite(parsed)) {
+        buffer.restoreCursor(start);
         return false;
-    buffer = probe;
+    }
     value = parsed;
     return true;
 }
@@ -594,12 +609,13 @@ bool readBoundedDwgHandle(dwgBuffer& buffer, std::uint64_t endBit,
                           dwgHandle& value) {
     if (!buffer.isGood() || currentDwgBit(&buffer) > endBit)
         return false;
-    dwgBuffer probe = buffer.forkIndependent();
+    const dwgBuffer::Cursor start = buffer.saveCursor();
     dwgHandle parsed;
-    if (!readDwgHandleChecked(probe, baseHandle, offset, parsed)
-        || currentDwgBit(&probe) > endBit)
+    if (!readDwgHandleChecked(buffer, baseHandle, offset, parsed)
+        || currentDwgBit(&buffer) > endBit) {
+        buffer.restoreCursor(start);
         return false;
-    buffer = probe;
+    }
     value = parsed;
     return true;
 }
@@ -610,17 +626,18 @@ bool readBoundedDwgObjectId(dwgBuffer& buffer, std::uint64_t endBit,
     if (!buffer.isGood() || currentDwgBit(&buffer) > endBit)
         return false;
 
-    dwgBuffer rawProbe = buffer.forkIndependent();
-    raw = rawProbe.getHandle();
-    if (!rawProbe.isGood() || currentDwgBit(&rawProbe) > endBit)
+    const dwgBuffer::Cursor start = buffer.saveCursor();
+    raw = buffer.getHandle();
+    const bool rawGood = buffer.isGood() && currentDwgBit(&buffer) <= endBit;
+    buffer.restoreCursor(start);
+    if (!rawGood)
         return false;
 
-    dwgBuffer resolvedProbe = buffer.forkIndependent();
-    resolved = resolvedProbe.getOffsetHandle(baseHandle);
-    if (!resolvedProbe.isGood() || currentDwgBit(&resolvedProbe) > endBit)
+    resolved = buffer.getOffsetHandle(baseHandle);
+    if (!buffer.isGood() || currentDwgBit(&buffer) > endBit) {
+        buffer.restoreCursor(start);
         return false;
-
-    buffer = resolvedProbe;
+    }
     return true;
 }
 
@@ -629,16 +646,17 @@ bool readBoundedVariableText(dwgBuffer& buffer, std::uint64_t endBit,
     if (!proxyEntityHasBits(buffer, endBit, 2))
         return false;
 
-    dwgBuffer probe = buffer.forkIndependent();
-    const std::uint16_t units = probe.getBitShort();
-    if (!probe.isGood())
-        return false;
-
+    const dwgBuffer::Cursor start = buffer.saveCursor();
+    const std::uint16_t units = buffer.getBitShort();
+    const bool unitsGood = buffer.isGood();
     const std::uint64_t bitsPerUnit = version > DRW::AC1018 ? 16u : 8u;
     std::uint64_t payloadBits = 0;
-    if (!dwgSafety::multiply(static_cast<std::uint64_t>(units), bitsPerUnit,
-                             payloadBits)
-        || !proxyEntityHasBits(probe, endBit, payloadBits))
+    const bool fits = unitsGood
+        && dwgSafety::multiply(static_cast<std::uint64_t>(units), bitsPerUnit,
+                               payloadBits)
+        && proxyEntityHasBits(buffer, endBit, payloadBits);
+    buffer.restoreCursor(start);
+    if (!fits)
         return false;
 
     value = buffer.getVariableText(version, false);
@@ -649,9 +667,8 @@ bool readBoundedDefaultDouble(dwgBuffer& buffer, std::uint64_t endBit,
                               double defaultValue, double& value) {
     if (!proxyEntityHasBits(buffer, endBit, 2))
         return false;
-    dwgBuffer probe = buffer.forkIndependent();
-    const std::uint8_t selector = probe.get2Bits();
-    if (!probe.isGood())
+    std::uint8_t selector = 0;
+    if (!peekDwgBits(buffer, 2, selector))
         return false;
     const std::uint64_t bits = selector == 0 ? 2
         : selector == 1 ? 34
@@ -668,10 +685,10 @@ bool readBoundedThickness(dwgBuffer& buffer, std::uint64_t endBit,
         return readBoundedBitDouble(buffer, endBit, value);
     if (!proxyEntityHasBits(buffer, endBit, 1))
         return false;
-    dwgBuffer probe = buffer.forkIndependent();
-    const bool isZero = probe.getBit() != 0;
-    if (!probe.isGood())
+    std::uint8_t zeroBit = 0;
+    if (!peekDwgBits(buffer, 1, zeroBit))
         return false;
+    const bool isZero = zeroBit != 0;
     buffer.getBit();
     if (!buffer.isGood())
         return false;
@@ -687,10 +704,10 @@ bool readBoundedExtrusion(dwgBuffer& buffer, std::uint64_t endBit,
     if (modern) {
         if (!proxyEntityHasBits(buffer, endBit, 1))
             return false;
-        dwgBuffer probe = buffer.forkIndependent();
-        const bool isDefault = probe.getBit() != 0;
-        if (!probe.isGood())
+        std::uint8_t defaultBit = 0;
+        if (!peekDwgBits(buffer, 1, defaultBit))
             return false;
+        const bool isDefault = defaultBit != 0;
         buffer.getBit();
         if (!buffer.isGood())
             return false;

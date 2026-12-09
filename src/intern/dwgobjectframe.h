@@ -33,7 +33,14 @@ class DwgObjectFrame {
 public:
     static constexpr std::uint64_t MaxBodySize = 256ULL * 1024ULL * 1024ULL;
 
-    bool readAt(dwgBuffer& buffer, DRW::Version version, std::uint64_t offset);
+    /// Copy: body() holds a copy of the frame body.
+    /// View: when the source buffer is in memory, the body is not copied and
+    /// only bodyData()/bodySize() are valid, as long as the source buffer's
+    /// memory lives. File-backed sources fall back to Copy.
+    enum class BodyMode { Copy, View };
+
+    bool readAt(dwgBuffer& buffer, DRW::Version version, std::uint64_t offset,
+                BodyMode mode = BodyMode::Copy);
 
     std::uint64_t offset() const { return m_offset; }
     /// R2010+ MC prefix: number of bits occupied by the handle stream.
@@ -45,12 +52,21 @@ public:
     std::uint32_t handleStreamBitSize() const { return m_handleStreamBitSize; }
     std::vector<std::uint8_t>& body() { return m_body; }
     const std::vector<std::uint8_t>& body() const { return m_body; }
+    /// Frame body bytes in either mode.
+    const std::uint8_t* bodyData() const {
+        return m_bodyView != nullptr ? m_bodyView : m_body.data();
+    }
+    std::size_t bodySize() const {
+        return m_bodyView != nullptr ? m_bodyViewSize : m_body.size();
+    }
 
 private:
     std::uint64_t m_offset{0};
     std::uint32_t m_objectDataBitSize{0};
     std::uint32_t m_handleStreamBitSize{0};
     std::vector<std::uint8_t> m_body;
+    const std::uint8_t* m_bodyView{nullptr};
+    std::size_t m_bodyViewSize{0};
 };
 
 #endif // DWGOBJECTFRAME_H

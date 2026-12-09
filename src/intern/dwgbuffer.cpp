@@ -174,33 +174,41 @@ bool dwgCharStream::read(std::uint8_t* s, std::uint64_t n){
         isOk = false;
         return false;
     }
-    for (std::uint64_t i=0; i<n; i++){
-        s[i]= stream[pos++];
-    }
+    std::memcpy(s, stream + pos, static_cast<std::size_t>(n));
+    pos += n;
     return true;
 }
 
 dwgBuffer::dwgBuffer(std::uint8_t *buf, std::uint64_t size, DRW_TextCodec *dc)
     :decoder{dc}
-    ,filestr{new dwgCharStream(buf, size)}
+    ,streamStorage{std::in_place_type<dwgCharStream>, buf, size}
+    ,filestr{activeStream(streamStorage)}
     ,maxSize{size}
 {}
 
 dwgBuffer::dwgBuffer(std::ifstream *stream, DRW_TextCodec *dc)
     :decoder{dc}
-    ,filestr{new dwgFileStream(stream)}
+    ,streamStorage{std::in_place_type<dwgFileStream>, stream}
+    ,filestr{activeStream(streamStorage)}
     ,maxSize{filestr->size()}
 {}
 
 dwgBuffer::dwgBuffer( const dwgBuffer& org )
     :decoder{org.decoder}
-    ,filestr{org.filestr->clone()}
+    ,streamStorage{org.streamStorage}
+    ,filestr{activeStream(streamStorage)}
     ,maxSize{filestr->size()}
     ,currByte{org.currByte}
     ,bitPos{org.bitPos}
     ,variableTextByteLength{org.variableTextByteLength}
     ,invalidState{org.invalidState}
 {}
+
+dwgBasicStream* dwgBuffer::activeStream(StreamStorage& storage) {
+    if (auto *charStream = std::get_if<dwgCharStream>(&storage))
+        return charStream;
+    return std::get_if<dwgFileStream>(&storage);
+}
 
 dwgBuffer dwgBuffer::forkIndependent() const {
     dwgBuffer copy(*this);
@@ -209,7 +217,8 @@ dwgBuffer dwgBuffer::forkIndependent() const {
 }
 
 dwgBuffer& dwgBuffer::operator=( const dwgBuffer& org ){
-    filestr.reset( org.filestr->clone());
+    streamStorage = org.streamStorage;
+    filestr = activeStream(streamStorage);
     decoder = org.decoder;
     maxSize = filestr->size();
     currByte = org.currByte;

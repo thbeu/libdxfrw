@@ -727,15 +727,19 @@ bool dwgReader::classifyDwgSourceFrame(dwgBuffer *dbuf, const objHandle &object,
   if (dbuf == nullptr)
     return false;
 
+  // Only the type code is decoded here, so view the body in place instead
+  // of copying it.
   DwgObjectFrame frame;
-  if (!frame.readAt(*dbuf, version, object.loc))
+  if (!frame.readAt(*dbuf, version, object.loc,
+                    DwgObjectFrame::BodyMode::View))
     return false;
-  if (frame.body().size() > std::numeric_limits<std::uint32_t>::max())
+  if (frame.bodySize() > std::numeric_limits<std::uint32_t>::max())
     return false;
-  classification.bodyByteSize = static_cast<std::uint32_t>(frame.body().size());
+  classification.bodyByteSize = static_cast<std::uint32_t>(frame.bodySize());
 
-  std::vector<std::uint8_t> &body = frame.body();
-  dwgBuffer buffer(body.data(), body.size(), &decoder);
+  // dwgBuffer takes a mutable pointer but only reads through it.
+  dwgBuffer buffer(const_cast<std::uint8_t *>(frame.bodyData()),
+                   frame.bodySize(), &decoder);
   const std::int16_t encodedType = buffer.getObjType(version);
   if (!buffer.isGood() || encodedType < 0)
     return false;
