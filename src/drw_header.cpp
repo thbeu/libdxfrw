@@ -55,11 +55,13 @@ bool DRW_Header::parseCode(int code, const std::unique_ptr<dxfReader>& reader){
         if (name =="$ACADVER") {
             reader->setVersion(*curr->content.s, true);
             version = reader->getVersion();
-            // An unrecognised $ACADVER is a format error, not an absent
-            // version.  Stop before the header callback can publish a
-            // partially interpreted document.
-            if (reader->getSourceVersion() == DRW::UNKNOWNV)
-                return false;
+            // An unrecognised $ACADVER (e.g. "AC18" written by some
+            // converters) is read as the newest version, which implies
+            // UTF-8 text, instead of rejecting the whole file.
+            if (reader->getSourceVersion() == DRW::UNKNOWNV) {
+                reader->setVersion("AC1032", true);
+                version = reader->getVersion();
+            }
         }
         break;
     case 2:
