@@ -440,10 +440,10 @@ bool dxfKeywordEquals(const std::string& value, const char* keyword) {
 
 bool dxfTableEntryComplete(const DRW_TableEntry& entry,
                            DRW::Version sourceVersion, bool nameOptional = false) {
-    if (entry.name.empty() && !nameOptional)
-        return false;
-    return sourceVersion == DRW::UNKNOWNV || sourceVersion <= DRW::AC1009
-        || entry.handle != DRW::NoHandle;
+    // A missing handle (group 5) is not checked: some writers, e.g. older
+    // libdxfrw versions, omit table entry handles even for R13+ files.
+    (void)sourceVersion;
+    return !entry.name.empty() || nameOptional;
 }
 
 std::string dxfSymbolNameKey(std::string value) {
@@ -9202,8 +9202,6 @@ bool dxfRW::processBlock() {
                 return false;
 
             const DRW::Version sourceVersion = reader->getSourceVersion();
-            const bool requiresHandle =
-                sourceVersion != DRW::UNKNOWNV && sourceVersion > DRW::AC1009;
             // Minimal modern BLOCK fixtures may omit the optional-looking
             // owner pair entirely. Once BLOCK carries a BLOCK_RECORD owner,
             // however, ENDBLK must carry an owner as well. It need not be the
@@ -9212,8 +9210,9 @@ bool dxfRW::processBlock() {
             const bool requiresOwner = reader->hasSourceVersion()
                 && sourceVersion > DRW::AC1014
                 && block.parentHandle != DRW::NoHandle;
-            if ((requiresHandle && !hasEndHandle)
-                || (requiresOwner && !hasEndOwner))
+            // Handles are not required: some writers, e.g. older libdxfrw
+            // versions, omit them for BLOCK/ENDBLK even in R13+ files.
+            if (requiresOwner && !hasEndOwner)
                 return false;
             return boundary == DxfEntityBoundary::NextEntity
                 || boundary == DxfEntityBoundary::EndSection;
@@ -9229,11 +9228,6 @@ bool dxfRW::processBlock() {
                 boundary == DxfEntityBoundary::EndSection) {
                 return setError(DRW::BAD_READ_BLOCKS);
             }
-            const bool requiresHandle =
-                reader->getSourceVersion() != DRW::UNKNOWNV
-                && reader->getSourceVersion() > DRW::AC1009;
-            if (requiresHandle && (!hasHandle || block.handle == DRW::NoHandle))
-                return setError(DRW::BAD_READ_BLOCKS);
             if (!hasName)
                 block.name.clear();
             if (block.handle != DRW::NoHandle
