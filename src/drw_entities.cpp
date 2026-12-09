@@ -9843,7 +9843,9 @@ bool DRW_LWPolyline::parseCode(int code, const std::unique_ptr<dxfReader>& reade
         width = reader->getDouble();
         break;
     case 70:
-        flags = reader->getInt32();
+        // Only the closed (1) and linetype generation (128) bits are
+        // defined; ignore others that some writers set instead of failing.
+        flags = reader->getInt32() & 0x81;
         break;
     case 90:
         if (m_dxfVertexCountSeen)
