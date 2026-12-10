@@ -8637,6 +8637,10 @@ bool dxfRW::processLType() {
     auto finishLType = [&]() -> bool {
         if (!reading)
             return true;
+        // A line type without a name cannot be referenced by any entity: skip
+        // it instead of failing the whole LTYPE table.
+        if (ltype.name.empty())
+            return true;
         if (!dxfTableEntryComplete(ltype, reader->getSourceVersion()))
             return false;
         ltype.update();
@@ -8680,8 +8684,12 @@ bool dxfRW::processLType() {
                 if (!publishLTypes())
                     return setError(DRW::BAD_CODE_PARSED);
                 return true;  //found ENDTAB terminate
-            } else {
+            } else if (dxfKeywordEquals(sectionstr, "ENDSEC")) {
                 return setError(DRW::BAD_READ_TABLES);
+            } else {
+                // Unknown record: skip its group codes, do not merge them
+                // into the previous line type.
+                reading = false;
             }
         } else if (reading) {
             if (!ltype.parseCode(code, reader)) {
@@ -8702,6 +8710,10 @@ bool dxfRW::processLayer() {
     std::vector<DRW_Layer> pendingLayers;
     std::set<std::uint32_t> seenHandles;
     const auto publishLayer = [&]() -> bool {
+        // A layer without a name cannot be referenced by any entity: skip it
+        // instead of failing the whole LAYER table.
+        if (layer.name.empty())
+            return true;
         if (!dxfTableEntryComplete(layer, reader->getSourceVersion())
             || !layer.validateDxf())
             return false;
@@ -8725,8 +8737,12 @@ bool dxfRW::processLayer() {
                 for (const DRW_Layer &entry : pendingLayers)
                     iface->addLayer(entry);
                 return true;  //found ENDTAB terminate
-            } else {
+            } else if (dxfKeywordEquals(sectionstr, "ENDSEC")) {
                 return setError(DRW::BAD_READ_TABLES);
+            } else {
+                // Unknown record: skip its group codes, do not merge them
+                // into the previous layer.
+                reading = false;
             }
         } else if (reading) {
             if (!layer.parseCode(code, reader)) {
