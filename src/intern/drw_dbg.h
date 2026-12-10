@@ -66,23 +66,23 @@ public:
     // DWG parse just to test a bool and return. MSVC silently ignores this
     // attribute rather than erroring -- a missed optimization there, not a
     // build break.
-    template<typename T> [[gnu::always_inline]] static void dbg(T&& v) {
+    template<typename T> __forceinline static void dbg(T&& v) {
         if (s_enabled) getInstance()->print(std::forward<T>(v));
     }
-    template<typename T> [[gnu::always_inline]] static void dbgH(T&& v) {
+    template<typename T> __forceinline static void dbgH(T&& v) {
         if (s_enabled) getInstance()->printH(std::forward<T>(v));
     }
-    template<typename T> [[gnu::always_inline]] static void dbgB(T&& v) {
+    template<typename T> __forceinline static void dbgB(T&& v) {
         if (s_enabled) getInstance()->printB(std::forward<T>(v));
     }
     template<typename C, typename S, typename H>
-    [[gnu::always_inline]] static void dbgHL(C&& c, S&& s, H&& h) {
+    __forceinline static void dbgHL(C&& c, S&& s, H&& h) {
         if (s_enabled) getInstance()->printHL(std::forward<C>(c),
                                               std::forward<S>(s),
                                               std::forward<H>(h));
     }
     template<typename X, typename Y, typename Z>
-    [[gnu::always_inline]] static void dbgPT(X&& x, Y&& y, Z&& z) {
+    __forceinline static void dbgPT(X&& x, Y&& y, Z&& z) {
         if (s_enabled) getInstance()->printPT(std::forward<X>(x),
                                               std::forward<Y>(y),
                                               std::forward<Z>(z));
