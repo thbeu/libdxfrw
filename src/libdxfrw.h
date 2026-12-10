@@ -114,6 +114,15 @@ public:
     void setDxfTextEncoding(DRW::DxfTextEncoding encoding) noexcept {
         m_dxfTextEncoding = encoding;
     }
+    /** Reports the progress of read() and readAscii(): called every few
+     * thousand records with the number of bytes read so far and the size of
+     * the input. Return false to stop reading; the read then fails. Pass an
+     * empty function to stop the reports. Select before reading.
+     */
+    using ProgressCallback = std::function<bool(std::uint64_t done, std::uint64_t total)>;
+    void setProgressCallback(ProgressCallback callback) {
+        m_progressCallback = std::move(callback);
+    }
     void setBinary(bool b) {binFile = b;}
 
     [[nodiscard]] bool write(DRW_Interface *interface_, DRW::Version ver, bool bin);
@@ -654,6 +663,7 @@ private:
     bool binFile {false};
     std::unique_ptr<dxfReader> reader;
     DRW::DxfTextEncoding m_dxfTextEncoding {DRW::DxfTextEncoding::Declared};
+    ProgressCallback m_progressCallback;
     std::unique_ptr<dxfWriter> writer;
     DRW_Interface *iface {nullptr};
     DRW_Header header;

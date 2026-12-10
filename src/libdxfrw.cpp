@@ -1193,6 +1193,26 @@ void dxfRW::setDebug(DRW::DebugLevel lvl){
     }
 }
 
+namespace {
+
+// MSVC's filebuf reads from its C stream in pieces of 4095 bytes, and the C
+// stream refills its default 4 KiB buffer with one system call each time,
+// which took over a tenth of the time to read a large DXF. A large buffer
+// makes that one call per MiB. It must be set after open() and before the
+// first read. libstdc++ and libc++ read large requests directly.
+void useLargeReadBuffer(std::ifstream &stream, std::vector<char> &buffer) {
+#if defined(_MSVC_STL_VERSION)
+    buffer.resize(1u << 20);
+    stream.rdbuf()->pubsetbuf(buffer.data(),
+                              static_cast<std::streamsize>(buffer.size()));
+#else
+    (void)stream;
+    (void)buffer;
+#endif
+}
+
+}  // namespace
+
 bool dxfRW::read(DRW_Interface *interface_, bool ext){
     drw_assert(fileName.empty() == false);
     version = DRW::UNKNOWNV;
@@ -1205,6 +1225,8 @@ bool dxfRW::read(DRW_Interface *interface_, bool ext){
     m_readingContext.blockRecordMap.clear();
     m_readRawHandles.clear();
     applyExt = ext;
+    // Declared before filestr: the stream reads into it until it is closed.
+    std::vector<char> readBuffer;
     std::ifstream filestr;
     if (nullptr == interface_) {
         return setError(DRW::BAD_UNKNOWN);
@@ -1220,6 +1242,10 @@ bool dxfRW::read(DRW_Interface *interface_, bool ext){
     char line2[22] = "AutoCAD Binary DXF\r\n";
     line2[20] = (char)26;
     line2[21] = '\0';
+    // The file size, for progress reports; asked of a stream of its own so
+    // that the reads below do not depend on seeking.
+    const std::streamoff fileSize =
+        std::ifstream(fileName.c_str(), std::ios_base::in | std::ios::binary | std::ios::ate).tellg();
     // Read the 22-byte sentinel plus the first 2 bytes of the group stream so
     // the binary sub-format can be detected before any group is parsed.
     filestr.read (line, 24);
@@ -1233,6 +1259,7 @@ bool dxfRW::read(DRW_Interface *interface_, bool ext){
         filestr.open (fileName.c_str(), std::ios_base::in | std::ios::binary);
         if (!filestr.is_open() || !filestr.good())
             return setError(DRW::BAD_OPEN);
+        useLargeReadBuffer(filestr, readBuffer);
         binFile = true;
         //skip sentinel
         filestr.seekg (22, std::ios::beg);
@@ -1249,13 +1276,24 @@ bool dxfRW::read(DRW_Interface *interface_, bool ext){
         DRW_DBG("dxfRW::read binary file\n");
     } else {
         binFile = false;
-        filestr.open (fileName.c_str(), std::ios_base::in);
+        // Read in binary mode: the reader applies the text-mode translation
+        // of the Windows C runtime itself (the only platform that has one),
+        // which is much faster than letting the runtime do it.
+        filestr.open (fileName.c_str(), std::ios_base::in | std::ios::binary);
         if (!filestr.is_open() || !filestr.good())
             return setError(DRW::BAD_OPEN);
-        reader = std::make_unique<dxfReaderAscii>(&filestr);
+        useLargeReadBuffer(filestr, readBuffer);
+#ifdef _WIN32
+        constexpr bool crtTextMode = true;
+#else
+        constexpr bool crtTextMode = false;
+#endif
+        reader = std::make_unique<dxfReaderAscii>(&filestr, crtTextMode);
     }
 
     reader->setDxfTextEncoding(m_dxfTextEncoding);
+    reader->setProgress(&m_progressCallback,
+                        fileSize > 0 ? static_cast<std::uint64_t>(fileSize) : 0);
     bool isOk {processDxf()};
     filestr.close();
     version = (DRW::Version) reader->getVersion();
@@ -1283,6 +1321,7 @@ bool dxfRW::readAscii(DRW_Interface *interface_, bool ext, std::string& content)
     std::istringstream strstream(content);
     reader = std::make_unique<dxfReaderAscii>(&strstream);
     reader->setDxfTextEncoding(m_dxfTextEncoding);
+    reader->setProgress(&m_progressCallback, content.size());
     bool isOk {processDxf()};
     version = (DRW::Version) reader->getVersion();
     m_sourceVersion = reader->getSourceVersion();
@@ -9044,10 +9083,14 @@ dxfRW::DxfEntityBoundary dxfRW::readEntityBoundary() {
 // Recovers from an entity or object that failed to parse or validate: moves
 // the reader to the next group 0, so reading goes on with the next record and
 // only the broken one is lost. recordsBefore is the reader's record count when
-// the record's processing started. Binary DXF is not recovered, because the
-// stream position after a failed value is undefined there.
+// the record's processing started. Binary DXF is recovered only when the
+// reader stopped between records: inside a record (a value it could not read,
+// an unknown group code) the stream position is undefined there. A record
+// rejected after it was read, by its parser or a size limit, leaves the
+// stream at the next record, so a large drawing whose SORTENTSTABLE exceeds
+// the entry limit still loads.
 bool dxfRW::skipFailedRecord(std::uint64_t recordsBefore) {
-    if (binFile)
+    if (binFile && !reader->atRecordBoundary())
         return false;
     DRW_DBG("dxfRW::skipFailedRecord: skipping "); DRW_DBG(nextentity);
     DRW_DBG("\n");
@@ -14008,24 +14051,31 @@ bool dxfRW::captureRawGroup(DRW_RawDxfObject &obj, int code,
         // The raw group string remains authoritative when the handle does not
         // fit this legacy 32-bit convenience field.
         obj.handle = reader->getHandleString();
-    } else if (330 == code) {
+    } else if (330 == code && obj.parentHandle == 0) {
         // Latch the OWNER 330 only — the one OUTSIDE any 102 {ACAD_REACTORS/
         // ACAD_XDICTIONARY} control group. Reactor 330s live at 102-group depth
         // >= 1; the prior code latched the LAST 330 unconditionally, so an object
         // whose only 330s are reactors (no owner 330) took a reactor handle as
         // its owner. Compute the depth from the groups captured so far (the
-        // current 330 is the last element) and latch only at depth 0.
-        int depth = 0;
-        for (std::size_t i = 0; i + 1 < obj.groups.size(); ++i) {
+        // current 330 is the last element) and latch only at depth 0. The
+        // depth is carried over from the previous 330: rescanning all groups
+        // each time was quadratic for objects with many 330s.
+        const std::size_t scanEnd = obj.groups.size() - 1;
+        if (obj.m_depthScanned > scanEnd) {
+            obj.m_depthScanned = 0;
+            obj.m_depth = 0;
+        }
+        for (std::size_t i = obj.m_depthScanned; i < scanEnd; ++i) {
             if (obj.groups[i].code() == 102
                 && obj.groups[i].type() == DRW_Variant::STRING) {
                 const char *v = obj.groups[i].c_str();
-                if (v && v[0] == '{' && v[1] != '\0') ++depth;
-                else if (v && v[0] == '}') --depth;
+                if (v && v[0] == '{' && v[1] != '\0') ++obj.m_depth;
+                else if (v && v[0] == '}') --obj.m_depth;
             }
         }
-        if (depth == 0 && obj.parentHandle == 0)
-        obj.parentHandle = reader->getHandleString();
+        obj.m_depthScanned = scanEnd;
+        if (obj.m_depth == 0)
+            obj.parentHandle = reader->getHandleString();
     }
     return true;
 }

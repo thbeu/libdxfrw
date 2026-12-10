@@ -76,6 +76,7 @@ HEADERS += \
     src/drw_acis.h \
     src/intern/drw_textcodec.h \
     src/intern/dxfreader.h \
+    src/intern/fast_float.h \
     src/intern/dxfparserlimits.h \
     src/intern/dxfwriter.h \
     src/intern/dwg_dxf_output_transaction.h \

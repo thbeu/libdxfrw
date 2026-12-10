@@ -10,6 +10,7 @@
 **  along with this program.  If not, see <http://www.gnu.org/licenses/>.    **
 ******************************************************************************/
 
+#include <cstddef>
 #include <cstdlib>
 #include <cctype>
 #include <cmath>
@@ -19,6 +20,7 @@
 #include <string>
 #include <algorithm>
 #include "dxfwriter.h"
+#include "dxfreader.h"
 
 namespace {
 
@@ -43,6 +45,20 @@ bool isSafeBinaryDxfString(const std::string& value) {
 bool isDxfInt16Value(int value) {
     return value >= static_cast<int>(std::numeric_limits<std::int16_t>::min())
         && value <= static_cast<int>(std::numeric_limits<std::uint16_t>::max());
+}
+
+// True if value is representable in a binary integer field of byteCount
+// bytes. Two-byte fields also take the unsigned bit pattern (0x8001), like
+// writeInt16 always did, and a one-byte field takes 0-255.
+bool fitsBinaryDxfInteger(std::int64_t value, std::size_t byteCount) {
+    switch (byteCount) {
+    case 1: return value >= 0 && value <= 0xFF;
+    case 2: return value >= std::numeric_limits<std::int16_t>::min()
+                   && value <= std::numeric_limits<std::uint16_t>::max();
+    case 4: return value >= std::numeric_limits<std::int32_t>::min()
+                   && value <= std::numeric_limits<std::uint32_t>::max();
+    default: return true;
+    }
 }
 
 bool writeAsciiDxfInteger(std::ostream *stream, int code, std::int64_t value) {
@@ -252,27 +268,30 @@ bool dxfWriterBinary::writeString(int code, std::string text) {
     return (filestr->good());
 }*/
 
-bool dxfWriterBinary::writeInt16(int code, int data) {
-    if (!isDxfInt16Value(data))
+bool dxfWriterBinary::writeInteger(int code, std::int64_t data,
+                                   std::size_t defaultBytes) {
+    // The size follows from the code alone, not from the write function a
+    // record happens to use: booleans written with writeInt16 (290-299 in
+    // DIMSTYLE, surfaces, ...) shifted every later record by one byte.
+    const std::size_t codeBytes = dxfBinaryIntegerBytes(code);
+    const std::size_t byteCount = codeBytes != 0 ? codeBytes : defaultBytes;
+    if (!fitsBinaryDxfInteger(data, byteCount))
         return recordWriteResult(false);
     const bool written = writeCode(code)
-        && writeLittleEndian(filestr,
-                             static_cast<std::uint16_t>(data), sizeof(std::uint16_t));
+        && writeLittleEndian(filestr, static_cast<std::uint64_t>(data), byteCount);
     return recordWriteResult(written);
+}
+
+bool dxfWriterBinary::writeInt16(int code, int data) {
+    return writeInteger(code, data, sizeof(std::uint16_t));
 }
 
 bool dxfWriterBinary::writeInt32(int code, int data) {
-    const bool written = writeCode(code)
-        && writeLittleEndian(filestr,
-                             static_cast<std::uint32_t>(data), sizeof(std::uint32_t));
-    return recordWriteResult(written);
+    return writeInteger(code, data, sizeof(std::uint32_t));
 }
 
 bool dxfWriterBinary::writeInt64(int code, std::int64_t data) {
-    const std::uint64_t bits = static_cast<std::uint64_t>(data);
-    const bool written = writeCode(code)
-        && writeLittleEndian(filestr, bits, sizeof(bits));
-    return recordWriteResult(written);
+    return writeInteger(code, data, sizeof(std::uint64_t));
 }
 
 bool dxfWriterBinary::writeDouble(int code, double data) {
@@ -288,9 +307,7 @@ bool dxfWriterBinary::writeDouble(int code, double data) {
 
 //saved as int or add a bool member??
 bool dxfWriterBinary::writeBool(int code, bool data) {
-    const bool written = writeCode(code)
-        && writeLittleEndian(filestr, data ? 1U : 0U, 1);
-    return recordWriteResult(written);
+    return writeInteger(code, data ? 1 : 0, 1);
 }
 
 bool dxfWriterBinary::writeCode(int code) {

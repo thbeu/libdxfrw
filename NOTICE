@@ -26,3 +26,9 @@ Local fork notes:
   LibreCAD maintains this copy in tree for DXF/DWG read/write integration.
   Current DWG coverage and maintenance notes live in
   DWG_REFERENCE_COVERAGE_STATUS.md and DWG_ROADMAP.md.
+
+Third-party code:
+  src/intern/fast_float.h is fast_float 9.0.0 by Daniel Lemire, João Paulo
+  Magalhaes and contributors (https://github.com/fastfloat/fast_float),
+  generated as a single header with its script/amalgamate.py --license MIT.
+  It is licensed under the MIT License; the license text is in the header.

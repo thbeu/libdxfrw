@@ -10,6 +10,8 @@
 **  along with this program.  If not, see <http://www.gnu.org/licenses/>.    **
 ******************************************************************************/
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <cctype>
@@ -20,9 +22,11 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <sstream>
 #include <locale>
 #include "dxfreader.h"
+#include "fast_float.h"
 #include "drw_textcodec.h"
 #include "drw_dbg.h"
 #include "drw_reserve.h"
@@ -144,15 +148,204 @@ constexpr DxfCodeRange kDxfCodeRanges[] = {
     {1071, 1071, DxfValueKind::I32},
 };
 
-DxfValueKind dxfValueKindForCode(int code) {
-    for (const DxfCodeRange& range : kDxfCodeRanges) {
-        if (code >= range.lo && code <= range.hi)
-            return range.kind;
+// Every row above lies below this bound, so higher codes are Unknown.
+constexpr int kDxfCodeTableSize = 1072;
+
+// kDxfCodeRanges resolved per code once, so readRec does one lookup per
+// record instead of scanning the rows.
+const std::array<DxfValueKind, kDxfCodeTableSize> kDxfValueKinds = [] {
+    std::array<DxfValueKind, kDxfCodeTableSize> kinds{};
+    for (int code = 0; code < kDxfCodeTableSize; ++code) {
+        kinds[code] = DxfValueKind::Unknown;
+        for (const DxfCodeRange& range : kDxfCodeRanges) {
+            if (code >= range.lo && code <= range.hi) {
+                kinds[code] = range.kind;
+                break;
+            }
+        }
     }
-    return DxfValueKind::Unknown;
+    return kinds;
+}();
+
+DxfValueKind dxfValueKindForCode(int code) {
+    if (code < 0 || code >= kDxfCodeTableSize)
+        return DxfValueKind::Unknown;
+    return kDxfValueKinds[code];
 }
 
+// ASCII DXF number parsing. Each value has a fast path for the plain
+// spellings that make up nearly every record, and the original strtoll /
+// strtod path for everything else. The fast path accepts a value only when
+// the original path accepts it with the same result in the "C" locale, and
+// leaves every other spelling (a '+' sign, a hexadecimal float, an embedded
+// NUL, an overflow, ...) to it, so the accepted values and the rejected
+// lines stay the same. fast_float parses with the grammar and the correct
+// rounding of std::from_chars, several times faster than strtod/strtol,
+// which are locale-aware, set errno and were the main cost of a read.
+
+// isspace() of the "C" locale: space, \t, \n, \v, \f and \r.
+inline bool isCSpace(char ch) {
+    return ch == ' ' || (ch >= '\t' && ch <= '\r');
+}
+
+bool parseIntegerFast(std::string_view text, long long &value) {
+    const char *p = text.data();
+    const char *end = p + text.size();
+    while (p < end && isCSpace(*p))
+        ++p;
+    const auto result = fast_float::from_chars(p, end, value, 10);
+    if (result.ec != std::errc{})
+        return false;
+    p = result.ptr;
+    while (p < end && isCSpace(*p))
+        ++p;
+    return p == end;
+}
+
+// The original parse: leading and trailing whitespace allowed, nothing else.
+bool parseIntegerSlow(const char *text, long long &value) {
+    char *end = nullptr;
+    errno = 0;
+    const long long parsed = std::strtoll(text, &end, 10);
+    while (end != nullptr && *end != '\0'
+           && std::isspace(static_cast<unsigned char>(*end))) {
+        ++end;
+    }
+    if (end == text || end == nullptr || *end != '\0' || errno == ERANGE)
+        return false;
+    value = parsed;
+    return true;
+}
+
+bool parseInteger(std::string_view text, long long &value) {
+    if (parseIntegerFast(text, value))
+        return true;
+    const std::string copy(text);
+    return parseIntegerSlow(copy.c_str(), value);
+}
+
+// A group code line: up to four digits, right-aligned with spaces ("  0",
+// " 10", "330", "1001"). Every other spelling goes to parseInteger.
+bool parseGroupCodeFast(std::string_view text, long long &value) {
+    const char *p = text.data();
+    const char *end = p + text.size();
+    while (p < end && *p == ' ')
+        ++p;
+    const char *digits = p;
+    long long code = 0;
+    while (p < end && p - digits < 4 && *p >= '0' && *p <= '9') {
+        code = code * 10 + (*p - '0');
+        ++p;
+    }
+    if (p == digits)
+        return false;
+    while (p < end && isCSpace(*p))
+        ++p;
+    if (p != end)
+        return false;
+    value = code;
+    return true;
+}
+
+bool parseDoubleFast(std::string_view text, double &value) {
+    const char *p = text.data();
+    const char *end = p + text.size();
+    while (p < end && isCSpace(*p))
+        ++p;
+    // Out of range (an overflow, or an underflow to zero or a subnormal) is
+    // left to strtod, which accepts the underflow.
+    const auto result = fast_float::from_chars(p, end, value);
+    if (result.ec != std::errc{} || !std::isfinite(value))
+        return false;
+    p = result.ptr;
+    while (p < end && isCSpace(*p))
+        ++p;
+    return p == end;
+}
+
+// The original parse. Overflow gives infinity. Underflow also sets ERANGE
+// but is a valid, tiny value: libdxfrw 0.5 wrote 4.94065645841e-324 for
+// $PSVPSCALE.
+bool parseDoubleSlow(const char *text, double &value) {
+    char *end = nullptr;
+    errno = 0;
+    const double parsed = std::strtod(text, &end);
+    while (end != nullptr && *end != '\0'
+           && std::isspace(static_cast<unsigned char>(*end))) {
+        ++end;
+    }
+    if (end == text || end == nullptr || *end != '\0'
+        || !std::isfinite(parsed)) {
+        return false;
+    }
+    value = parsed;
+    return true;
+}
+
+bool parseDouble(std::string_view text, double &value) {
+    if (parseDoubleFast(text, value))
+        return true;
+    const std::string copy(text);
+    return parseDoubleSlow(copy.c_str(), value);
+}
+
+// Read size of dxfReadBuffer; a longer line grows the buffer.
+constexpr std::size_t kReadBlockSize = 512u * 1024u;
+
 }  // namespace
+
+std::size_t dxfBinaryIntegerBytes(int code) {
+    switch (dxfValueKindForCode(code)) {
+    case DxfValueKind::Bln: return 1;
+    case DxfValueKind::I16: return 2;
+    case DxfValueKind::I32: return 4;
+    case DxfValueKind::I64: return 8;
+    default: return 0;
+    }
+}
+
+bool dxfHandleSet::insert(std::uint64_t value) {
+    if (value == 0)
+        return true;  // the empty-slot marker; never stored
+    if (value < kBitmapLimit) {
+        const std::size_t word = static_cast<std::size_t>(value >> 6);
+        if (word >= m_bits.size()) {
+            constexpr std::size_t maxWords = static_cast<std::size_t>(kBitmapLimit >> 6);
+            m_bits.resize(std::max(word + 1, std::min(m_bits.size() * 2, maxWords)), 0);
+        }
+        const std::uint64_t bit = std::uint64_t{1} << (value & 63u);
+        if ((m_bits[word] & bit) != 0)
+            return false;
+        m_bits[word] |= bit;
+        return true;
+    }
+    if ((m_size + 1) * 2 > m_slots.size())
+        grow();
+    const std::size_t mask = m_slots.size() - 1;
+    for (std::size_t i = slotOf(value, mask);; i = (i + 1) & mask) {
+        if (m_slots[i] == value)
+            return false;
+        if (m_slots[i] == 0) {
+            m_slots[i] = value;
+            ++m_size;
+            return true;
+        }
+    }
+}
+
+void dxfHandleSet::grow() {
+    std::vector<std::uint64_t> slots(m_slots.empty() ? 1024 : m_slots.size() * 2, 0);
+    slots.swap(m_slots);
+    const std::size_t mask = m_slots.size() - 1;
+    for (std::uint64_t value : slots) {
+        if (value == 0)
+            continue;
+        std::size_t i = slotOf(value, mask);
+        while (m_slots[i] != 0)
+            i = (i + 1) & mask;
+        m_slots[i] = value;
+    }
+}
 
 bool dxfReader::readRec(int *codeData) {
 //    std::string text;
@@ -173,6 +366,15 @@ bool dxfReader::readRec(int *codeData) {
     };
     invalidateRecord();
 
+    if (m_cancelled)
+        return false;
+    if (m_progress != nullptr && *m_progress && m_recordCount % kProgressInterval == 0
+        && !(*m_progress)(m_input.consumed(), m_progressTotal)) {
+        m_cancelled = true;
+        return false;
+    }
+
+    m_atRecordBoundary = false;
     // Comments are ignored only after the first SECTION marker. Skip a run
     // iteratively so hostile input cannot grow the call stack.
     do {
@@ -210,25 +412,25 @@ bool dxfReader::readRec(int *codeData) {
         return false;
     }
 
-    // Use !fail() not good(): std::getline that reads a final record WITHOUT a
-    // trailing newline sets eofbit (good()==false) on an otherwise SUCCESSFUL
-    // extraction (fail()==false). good() would wrongly reject that last record;
-    // a genuine failed read sets failbit, which !fail() still catches. (Binary
-    // readers gate on their own good() check, so this is a no-op for them.)
-    if (!valueOk || filestr->fail()) {
+    // A final record without a trailing newline is complete; only running out
+    // of input inside a value fails (the buffer's failure, like failbit).
+    if (!valueOk || m_input.failed()) {
         invalidateRecord();
         return false;
     }
+    m_atRecordBoundary = true;
     // Code 5 is intentionally excluded: DIMSTYLE uses it for a block-name
     // string in valid files. All other pointer/handle ranges are unambiguous.
-    const bool validHandle = m_allowWideHandleLexemes
-        ? isValidHandleLexeme()
-        : isValidHandleString();
-    const bool dimstyleName = m_allowDimstyleNames
-        && (code == 340 || (code > 340 && code <= 344 && strData.empty()));
-    if (isUnambiguousDxfHandleCode(code) && !validHandle && !dimstyleName) {
-        invalidateRecord();
-        return false;
+    if (isUnambiguousDxfHandleCode(code)) {
+        const bool validHandle = m_allowWideHandleLexemes
+            ? isValidHandleLexeme()
+            : isValidHandleString();
+        const bool dimstyleName = m_allowDimstyleNames
+            && (code == 340 || (code > 340 && code <= 344 && strData.empty()));
+        if (!validHandle && !dimstyleName) {
+            invalidateRecord();
+            return false;
+        }
     }
     return true;
 }
@@ -261,17 +463,94 @@ bool dxfReader::registerSelfHandle() {
     // record as one registration, while still rejecting a later record.
     if (m_currentSelfHandleRegistered && m_currentSelfHandle == value)
         return true;
-    if (!m_selfHandles.insert(value).second)
+    if (!m_selfHandles.insert(value))
         return false;
     m_currentSelfHandle = value;
     m_currentSelfHandleRegistered = true;
     return true;
 }
 
+bool dxfReadBuffer::fill() {
+    // Keep the unconsumed bytes and read the next block behind them.
+    if (m_pos > 0) {
+        std::memmove(m_buf.data(), m_buf.data() + m_pos, m_end - m_pos);
+        m_end -= m_pos;
+        m_pos = 0;
+    }
+    if (m_buf.empty())
+        m_buf.resize(kReadBlockSize);
+    else if (m_end == m_buf.size())
+        m_buf.resize(m_buf.size() * 2);  // a line longer than the buffer
+    m_stream->read(m_buf.data() + m_end,
+                   static_cast<std::streamsize>(m_buf.size() - m_end));
+    if (m_stream->bad())
+        return false;
+    std::size_t readEnd = m_end + static_cast<std::size_t>(m_stream->gcount());
+    if (!m_stream->good())
+        m_eof = true;
+    if (m_stopAtCtrlZ) {
+        const void *ctrlZ = std::memchr(m_buf.data() + m_end, '\x1A', readEnd - m_end);
+        if (ctrlZ != nullptr) {
+            readEnd = static_cast<std::size_t>(static_cast<const char *>(ctrlZ) - m_buf.data());
+            m_eof = true;
+        }
+    }
+    m_streamOffset += readEnd - m_end;
+    m_end = readEnd;
+    return true;
+}
+
+bool dxfReadBuffer::read(void *dest, std::size_t n) {
+    if (m_failed)
+        return false;
+    while (m_end - m_pos < n) {
+        if (m_eof || !fill()) {
+            m_failed = true;
+            return false;
+        }
+    }
+    std::memcpy(dest, m_buf.data() + m_pos, n);
+    m_pos += n;
+    return true;
+}
+
+bool dxfReadBuffer::readUntil(char delimiter, std::string_view &text, bool &delimited) {
+    if (m_failed)
+        return false;
+    std::size_t searched = 0;  // bytes after m_pos known not to hold it
+    for (;;) {
+        const char *begin = m_buf.data() + m_pos;
+        if (m_pos + searched < m_end) {
+            const void *found = std::memchr(begin + searched, delimiter, m_end - m_pos - searched);
+            if (found != nullptr) {
+                const char *textEnd = static_cast<const char *>(found);
+                text = std::string_view(begin, static_cast<std::size_t>(textEnd - begin));
+                m_pos = static_cast<std::size_t>(textEnd - m_buf.data()) + 1;
+                delimited = true;
+                return true;
+            }
+            searched = m_end - m_pos;
+        }
+        if (m_eof) {
+            if (m_pos == m_end) {
+                m_failed = true;
+                return false;
+            }
+            text = std::string_view(begin, m_end - m_pos);
+            m_pos = m_end;
+            delimited = false;
+            return true;
+        }
+        if (!fill()) {
+            m_failed = true;
+            return false;
+        }
+    }
+}
+
 bool dxfReaderBinary::readCode(int *code) {
     unsigned char buffer[2] = {};
-    filestr->read(reinterpret_cast<char*>(buffer), 2);
-    if (!filestr->good())
+    if (!m_input.read(buffer, 2))
         return false;
     *code = static_cast<int>(buffer[0])
         | (static_cast<int>(buffer[1]) << 8);
@@ -282,16 +561,14 @@ bool dxfReaderBinary::readCode(int *code) {
 
 bool dxfReaderBinaryR12::readCode(int *code) {
     unsigned char b = 0;
-    filestr->read(reinterpret_cast<char*>(&b), 1);
-    if (!filestr->good())
+    if (!m_input.read(&b, 1))
         return false;
     if (b == 255) {
         // 0xFF is the extended-data escape: the real 16-bit LE group code
         // follows in the next two bytes (R12 carries xdata codes >= 255 this
         // way). Matches ezdxf binary_tags_loader.
         unsigned char buffer[2] = {};
-        filestr->read(reinterpret_cast<char*>(buffer), 2);
-        if (!filestr->good())
+        if (!m_input.read(buffer, 2))
             return false;
         *code = static_cast<int>(buffer[0])
             | (static_cast<int>(buffer[1]) << 8);
@@ -303,28 +580,42 @@ bool dxfReaderBinaryR12::readCode(int *code) {
     return true;
 }
 
+// A string runs up to its terminating NUL; one that the input ends before is
+// invalid.
 bool dxfReaderBinary::readString() {
     type = STRING;
-    std::getline(*filestr, strData, '\0');
+    std::string_view text;
+    bool terminated = false;
+    if (!m_input.readUntil('\0', text, terminated)) {
+        strData.clear();
+        rawData.clear();
+        return false;
+    }
+    strData.assign(text.data(), text.size());
     rawData = strData;
     DRW_DBG(strData); DRW_DBG("\n");
-    return (filestr->good());
+    return terminated;
 }
 
 bool dxfReaderBinary::readString(std::string *text) {
     type = STRING;
-    std::getline(*filestr, *text, '\0');
+    std::string_view value;
+    bool terminated = false;
+    if (!m_input.readUntil('\0', value, terminated)) {
+        text->clear();
+        rawData.clear();
+        return false;
+    }
+    text->assign(value.data(), value.size());
     rawData = *text;
     DRW_DBG(*text); DRW_DBG("\n");
-    return (filestr->good());
+    return terminated;
 }
 
 bool dxfReaderBinary::readBinary() {
     type = BINARY;
     unsigned char chunklen {0};
-
-    filestr->read( reinterpret_cast<char *>(&chunklen), 1);
-    if (!filestr->good())
+    if (!m_input.read(&chunklen, 1))
         return false;
     // Binary DXF stores binary chunks as a one-byte length, but the DXF
     // format limits each 310-319/1004 chunk to 127 bytes.
@@ -332,31 +623,27 @@ bool dxfReaderBinary::readBinary() {
         return false;
     // Capture the chunk bytes as an upper-hex string — the canonical ASCII form
     // of binary codes (310-319/1004) — so getString() returns the real data.
-    // Previously this seeked past the chunk and never wrote strData, so any
-    // binary group on a binary read (typed entity OR raw-net object) re-emitted
-    // a STALE strData (the previous record's value). Same net stream advance.
+    unsigned char bytes[127] = {};
+    if (!m_input.read(bytes, chunklen))
+        return false;
     strData.clear();
     if (!DRW::reserve(strData, static_cast<int>(chunklen) * 2))
         return false;
     static const char hex[] = "0123456789ABCDEF";
     for (unsigned i = 0; i < chunklen; ++i) {
-        char b = 0;
-        filestr->read(&b, 1);
-        const unsigned char u = static_cast<unsigned char>(b);
-        strData.push_back(hex[(u >> 4) & 0xF]);
-        strData.push_back(hex[u & 0xF]);
+        strData.push_back(hex[(bytes[i] >> 4) & 0xF]);
+        strData.push_back(hex[bytes[i] & 0xF]);
     }
     rawData = strData;
     DRW_DBG( chunklen); DRW_DBG( " byte(s) binary data read\n");
 
-    return (filestr->good());
+    return true;
 }
 
 bool dxfReaderBinary::readInt16() {
     type = INT32;
     unsigned char buffer[2] = {};
-    filestr->read(reinterpret_cast<char*>(buffer), 2);
-    if (!filestr->good())
+    if (!m_input.read(buffer, 2))
         return false;
     intData = static_cast<std::int16_t>((static_cast<unsigned char>(buffer[1]) << 8)
                                   | static_cast<unsigned char>(buffer[0]));
@@ -367,8 +654,7 @@ bool dxfReaderBinary::readInt16() {
 bool dxfReaderBinary::readInt32() {
     type = INT32;
     unsigned char buffer[4] = {};
-    filestr->read(reinterpret_cast<char*>(buffer), 4);
-    if (!filestr->good())
+    if (!m_input.read(buffer, 4))
         return false;
     std::uint32_t value = static_cast<std::uint32_t>(buffer[0])
         | (static_cast<std::uint32_t>(buffer[1]) << 8)
@@ -382,8 +668,7 @@ bool dxfReaderBinary::readInt32() {
 bool dxfReaderBinary::readInt64() {
     type = INT64;
     unsigned char buffer[8] = {};
-    filestr->read(reinterpret_cast<char*>(buffer), 8);
-    if (!filestr->good())
+    if (!m_input.read(buffer, 8))
         return false;
     std::uint64_t value = 0;
     for (int i = 0; i < 8; ++i)
@@ -396,8 +681,7 @@ bool dxfReaderBinary::readInt64() {
 bool dxfReaderBinary::readDouble() {
     type = DOUBLE;
     unsigned char buffer[8] = {};
-    filestr->read(reinterpret_cast<char*>(buffer), 8);
-    if (!filestr->good())
+    if (!m_input.read(buffer, 8))
         return false;
     std::uint64_t value = 0;
     for (int i = 0; i < 8; ++i)
@@ -411,53 +695,74 @@ bool dxfReaderBinary::readDouble() {
 bool dxfReaderBinary::readBool() {
     type = BOOL;
     unsigned char buffer[1] = {};
-    filestr->read(reinterpret_cast<char*>(buffer), 1);
-    if (!filestr->good())
+    if (!m_input.read(buffer, 1))
         return false;
     intData = static_cast<int>(buffer[0]);
     DRW_DBG(intData); DRW_DBG("\n");
     return true;
 }
 
+bool dxfReaderAscii::nextLine(std::string_view &line) {
+    bool terminated = false;
+    if (!m_input.readUntil('\n', line, terminated))
+        return false;
+    // Text mode reads CR LF as LF.
+    if (terminated && m_crtTextMode && !line.empty() && line.back() == '\r')
+        line.remove_suffix(1);
+    if (!line.empty() && line.back() == '\r')
+        line.remove_suffix(1);
+    return true;
+}
+
+bool dxfReaderAscii::readNumberLine() {
+    type = STRING;
+    std::string_view line;
+    if (!nextLine(line)) {
+        rawData.clear();
+        return false;
+    }
+    rawData.assign(line.data(), line.size());
+    return true;
+}
+
 bool dxfReaderAscii::readCode(int *code) {
-    std::string text;
-    std::getline(*filestr, text);
-    if (filestr->fail())  // !fail(): accept a final newline-less line (eofbit set, fail() clear)
+    std::string_view line;
+    if (!nextLine(line))
         return false;
-    if (!text.empty() && text.at(text.size()-1) == '\r')
-        text.erase(text.size()-1);
-    char *end = nullptr;
-    errno = 0;
-    long parsed = std::strtol(text.c_str(), &end, 10);
-    while (end != nullptr && *end != '\0'
-           && std::isspace(static_cast<unsigned char>(*end))) {
-        ++end;
-    }
-    if (end == text.c_str() || end == nullptr || *end != '\0'
-        || errno == ERANGE || parsed < 0 || parsed > 1071) {
+    long long parsed = 0;
+    if (!(parseGroupCodeFast(line, parsed) || parseInteger(line, parsed))
+        || parsed < 0 || parsed > 1071)
         return false;
-    }
     *code = static_cast<int>(parsed);
     DRW_DBG(*code); DRW_DBG("\n");
     return true;
 }
+
 bool dxfReaderAscii::readString(std::string *text) {
     type = STRING;
-    std::getline(*filestr, *text);
-    if (!text->empty() && text->at(text->size()-1) == '\r')
-        text->erase(text->size()-1);
+    std::string_view line;
+    if (!nextLine(line)) {
+        text->clear();
+        rawData.clear();
+        return false;
+    }
+    text->assign(line.data(), line.size());
     rawData = *text;
-    return (!filestr->fail());
+    return true;
 }
 
 bool dxfReaderAscii::readString() {
     type = STRING;
-    std::getline(*filestr, strData);
-    if (!strData.empty() && strData.at(strData.size()-1) == '\r')
-        strData.erase(strData.size()-1);
+    std::string_view line;
+    if (!nextLine(line)) {
+        strData.clear();
+        rawData.clear();
+        return false;
+    }
+    strData.assign(line.data(), line.size());
     rawData = strData;
     DRW_DBG(strData); DRW_DBG("\n");
-    return (!filestr->fail());
+    return true;
 }
 
 bool dxfReaderAscii::readBinary() {
@@ -472,128 +777,78 @@ bool dxfReaderAscii::readBinary() {
 }
 
 bool dxfReaderAscii::readInt16() {
-    std::string text;
-    if (readString(&text)){
-        char *end = nullptr;
-        errno = 0;
-        const long long parsed = std::strtoll(text.c_str(), &end, 10);
-        while (end != nullptr && *end != '\0'
-               && std::isspace(static_cast<unsigned char>(*end))) {
-            ++end;
-        }
-        if (end == text.c_str() || end == nullptr || *end != '\0'
-            || errno == ERANGE
-            // DXF 16-bit flag fields may be written as an unsigned bit
-            // pattern (for example 0x8001). Keep both signed values and all
-            // values representable by the two-byte field.
-            || parsed < std::numeric_limits<std::int16_t>::min()
-            || parsed > std::numeric_limits<std::uint16_t>::max()) {
-            return false;
-        }
-        type = INT32;
-        intData = static_cast<int>(parsed);
-        DRW_DBG(intData); DRW_DBG("\n");
-        return true;
+    if (!readNumberLine())
+        return false;
+    long long parsed = 0;
+    // DXF 16-bit flag fields may be written as an unsigned bit pattern (for
+    // example 0x8001). Keep both signed values and all values representable
+    // by the two-byte field.
+    if (!parseInteger(rawData, parsed)
+        || parsed < std::numeric_limits<std::int16_t>::min()
+        || parsed > std::numeric_limits<std::uint16_t>::max()) {
+        return false;
     }
-    return false;
+    type = INT32;
+    intData = static_cast<int>(parsed);
+    DRW_DBG(intData); DRW_DBG("\n");
+    return true;
 }
 
 bool dxfReaderAscii::readInt32() {
-    std::string text;
-    if (readString(&text)){
-        char *end = nullptr;
-        errno = 0;
-        const long long parsed = std::strtoll(text.c_str(), &end, 10);
-        while (end != nullptr && *end != '\0'
-               && std::isspace(static_cast<unsigned char>(*end))) {
-            ++end;
-        }
-        if (end == text.c_str() || end == nullptr || *end != '\0'
-            || errno == ERANGE
-            || parsed < std::numeric_limits<std::int32_t>::min()
-            || parsed > std::numeric_limits<std::int32_t>::max()) {
-            return false;
-        }
-        type = INT32;
-        intData = static_cast<int>(parsed);
-        DRW_DBG(intData); DRW_DBG("\n");
-        return true;
+    if (!readNumberLine())
+        return false;
+    long long parsed = 0;
+    if (!parseInteger(rawData, parsed)
+        || parsed < std::numeric_limits<std::int32_t>::min()
+        || parsed > std::numeric_limits<std::int32_t>::max()) {
+        return false;
     }
-    return false;
+    type = INT32;
+    intData = static_cast<int>(parsed);
+    DRW_DBG(intData); DRW_DBG("\n");
+    return true;
 }
 
 bool dxfReaderAscii::readInt64() {
-    std::string text;
-    if (readString(&text)){
-        char *end = nullptr;
-        errno = 0;
-        const long long parsed = std::strtoll(text.c_str(), &end, 10);
-        while (end != nullptr && *end != '\0'
-               && std::isspace(static_cast<unsigned char>(*end))) {
-            ++end;
-        }
-        if (end == text.c_str() || end == nullptr || *end != '\0'
-            || errno == ERANGE
-            || parsed < std::numeric_limits<std::int64_t>::min()
-            || parsed > std::numeric_limits<std::int64_t>::max()) {
-            return false;
-        }
-        type = INT64;
-        int64 = static_cast<std::int64_t>(parsed);
-        DRW_DBG(int64); DRW_DBG(" int64\n");
-        return true;
-    }
-    return false;
+    if (!readNumberLine())
+        return false;
+    long long parsed = 0;
+    if (!parseInteger(rawData, parsed))
+        return false;
+    type = INT64;
+    int64 = static_cast<std::int64_t>(parsed);
+    DRW_DBG(int64); DRW_DBG(" int64\n");
+    return true;
 }
 
 bool dxfReaderAscii::readDouble() {
-    std::string text;
-    if (readString(&text)){
-        char *end = nullptr;
-        errno = 0;
-        double parsed = std::strtod(text.c_str(), &end);
-        while (end != nullptr && *end != '\0'
-               && std::isspace(static_cast<unsigned char>(*end))) {
-            ++end;
-        }
-        // Overflow gives infinity. Underflow also sets ERANGE but is a valid,
-        // tiny value: libdxfrw 0.5 wrote 4.94065645841e-324 for $PSVPSCALE.
-        if (end == text.c_str() || end == nullptr || *end != '\0'
-            || !std::isfinite(parsed)) {
-            DRW_DBG("dxfReaderAscii::readDouble(): reading double error: ");
-            DRW_DBG(text);
-            DRW_DBG('\n');
-            return false;
-        }
-        type = DOUBLE;
-        doubleData = parsed;
-        DRW_DBG(doubleData); DRW_DBG('\n');
-        return true;
+    if (!readNumberLine())
+        return false;
+    double parsed = 0.0;
+    if (!parseDouble(rawData, parsed)) {
+        DRW_DBG("dxfReaderAscii::readDouble(): reading double error: ");
+        DRW_DBG(rawData);
+        DRW_DBG('\n');
+        return false;
     }
-    return false;
+    type = DOUBLE;
+    doubleData = parsed;
+    DRW_DBG(doubleData); DRW_DBG('\n');
+    return true;
 }
 
 //saved as int or add a bool member??
 bool dxfReaderAscii::readBool() {
-    std::string text;
-    if (readString(&text)){
-        char *end = nullptr;
-        errno = 0;
-        long parsed = std::strtol(text.c_str(), &end, 10);
-        while (end != nullptr && *end != '\0'
-               && std::isspace(static_cast<unsigned char>(*end))) {
-            ++end;
-        }
-        if (end == text.c_str() || end == nullptr || *end != '\0'
-            || errno == ERANGE
-            || parsed < std::numeric_limits<std::int32_t>::min()
-            || parsed > std::numeric_limits<std::int32_t>::max()) {
-            return false;
-        }
-        type = BOOL;
-        intData = static_cast<int>(parsed);
-        DRW_DBG(intData); DRW_DBG("\n");
-        return true;
+    if (!readNumberLine())
+        return false;
+    long long parsed = 0;
+    if (!parseInteger(rawData, parsed)
+        || parsed < std::numeric_limits<std::int32_t>::min()
+        || parsed > std::numeric_limits<std::int32_t>::max()) {
+        return false;
     }
-    return false;
+    type = BOOL;
+    intData = static_cast<int>(parsed);
+    DRW_DBG(intData); DRW_DBG("\n");
+    return true;
 }

@@ -1026,6 +1026,11 @@ struct DRW_RawDxfObject {
   bool hasRawValues = false;
   DRW::Version m_version =
       DRW::UNKNOWNV; /*!< source DXF version, if captured */
+  // 102 control-group depth after the first m_depthScanned groups, kept by
+  // the DXF reader so that latching the owner 330 does not rescan all
+  // groups for every 330 (groups are only ever appended).
+  std::size_t m_depthScanned = 0;
+  int m_depth = 0;
 };
 
 //! Lossless carrier for a DXF section that libdxfrw does not model.

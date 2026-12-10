@@ -136,6 +136,10 @@ public:
     virtual bool writeBool(int code, bool data);
 protected:
     virtual bool writeCode(int code);
+private:
+    // Writes an integer in the size its group code takes in binary DXF;
+    // defaultBytes for a code that does not hold an integer.
+    bool writeInteger(int code, std::int64_t data, std::size_t defaultBytes);
 };
 
 class dxfWriterBinaryR12 final : public dxfWriterBinary {

@@ -10,6 +10,23 @@
 #include "drw_cptable949.h"
 #include "drw_cptable950.h"
 
+namespace {
+
+// True if s is 7-bit ASCII without a backslash, which starts the \U+ and \M+
+// escapes. DRW_Converter and DRW_ConvTable return such a string unchanged,
+// so they copy it at once instead of building the result per character:
+// nearly every layer name and string of a drawing is like that.
+bool isPlainAscii(std::string_view s) {
+    for (const char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c >= 0x80 || c == '\\')
+            return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 DRW_TextCodec::DRW_TextCodec()
     : version{DRW::AC1021}
     , conv( new DRW_Converter(nullptr, 0) )
@@ -195,6 +212,8 @@ void DRW_TextCodec::setByteCodePage(const std::string &c) {
 }
 
 std::string DRW_Converter::toUtf8(std::string_view s) {
+    if (isPlainAscii(s))
+        return std::string{s};
     std::string result;
     int j = 0;
     unsigned int i= 0;
@@ -265,6 +284,8 @@ std::string DRW_ConvTable::fromUtf8(std::string_view s) {
 }
 
 std::string DRW_ConvTable::toUtf8(std::string_view s) {
+    if (isPlainAscii(s))
+        return std::string{s};
     std::string res;
     for ( auto it=s.begin() ; it < s.end(); ++it ) {
         unsigned char c = *it;
