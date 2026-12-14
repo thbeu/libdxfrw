@@ -5406,9 +5406,14 @@ dwgReader::DwgMappedEntityOutcome dwgReader::stagePendingPolylineVertex(
     return disownChild(handle);
   if (pendingIt != m_pendingPolylineStates.end()) {
     PendingPolylineState &pending = pendingIt->second;
-    const bool expected = std::find(pending.entity.hadlesList.cbegin(),
-                                    pending.entity.hadlesList.cend(),
-                                    handle) != pending.entity.hadlesList.cend();
+    bool expected = false;
+    try {
+      expected = pending.declares(handle);
+    } catch (...) {
+      terminalizePendingPolylineState(owner,
+                                      DwgInsertTerminalReason::MalformedGroup);
+      return DwgMappedEntityOutcome::Rejected;
+    }
     // The POLYLINE this VERTEX names does not declare it: the VERTEX claims a
     // membership nobody granted. The POLYLINE is left alone, the VERTEX is
     // rejected on its own (and so is any group that does declare it).
@@ -5420,10 +5425,7 @@ dwgReader::DwgMappedEntityOutcome dwgReader::stagePendingPolylineVertex(
     std::vector<std::uint32_t> conflictingOwners;
     try {
       for (const auto &candidate : m_pendingPolylineStates) {
-        if (candidate.first != owner &&
-            std::find(candidate.second.entity.hadlesList.cbegin(),
-                      candidate.second.entity.hadlesList.cend(),
-                      handle) != candidate.second.entity.hadlesList.cend()) {
+        if (candidate.first != owner && candidate.second.declares(handle)) {
           conflictingOwners.push_back(candidate.first);
         }
       }
@@ -5444,11 +5446,14 @@ dwgReader::DwgMappedEntityOutcome dwgReader::stagePendingPolylineVertex(
       return DwgMappedEntityOutcome::Rejected;
     }
 
-    const bool duplicate =
-        std::any_of(pending.vertices.cbegin(), pending.vertices.cend(),
-                    [handle](const StagedVertexState &current) {
-                      return current.entity.handle == handle;
-                    });
+    bool duplicate = false;
+    try {
+      duplicate = pending.hasStaged(handle);
+    } catch (...) {
+      terminalizePendingPolylineState(owner,
+                                      DwgInsertTerminalReason::MalformedGroup);
+      return DwgMappedEntityOutcome::Rejected;
+    }
     if (duplicate || !pending.entity.isDwgVertexCompatible(vertex)) {
       terminalizePendingPolylineState(owner,
                                       DwgInsertTerminalReason::MalformedGroup);
@@ -5554,23 +5559,31 @@ bool dwgReader::preparePolylineCommit(std::uint32_t handle,
   } catch (...) {
     return false;
   }
-  for (const std::uint32_t expected : pending.entity.hadlesList) {
-    if (expected == DRW::NoHandle)
-      return false;
-    const auto vertexIt =
-        std::find_if(pending.vertices.begin(), pending.vertices.end(),
-                     [expected, handle](const StagedVertexState &vertex) {
-                       return vertex.entity.handle == expected &&
-                              vertex.entity.parentHandle == handle;
-                     });
-    if (vertexIt == pending.vertices.end() ||
-        !validateStagedFrame(vertexIt->frame) ||
-        std::find(prepared.orderedVertices.cbegin(),
-                  prepared.orderedVertices.cend(),
-                  &*vertexIt) != prepared.orderedVertices.cend()) {
-      return false;
+  // The vertices by handle (the first one of each, as a search would find)
+  // and the ones already ordered: searching both lists for every declared
+  // child was quadratic, a minute for a mesh of 10^5 vertices.
+  std::unordered_map<std::uint32_t, StagedVertexState *> vertexByHandle;
+  std::unordered_set<const StagedVertexState *> ordered;
+  try {
+    vertexByHandle.reserve(pending.vertices.size());
+    ordered.reserve(pending.vertices.size());
+    for (StagedVertexState &vertex : pending.vertices) {
+      if (vertex.entity.parentHandle == handle)
+        vertexByHandle.emplace(vertex.entity.handle, &vertex);
     }
-    prepared.orderedVertices.push_back(&*vertexIt);
+    for (const std::uint32_t expected : pending.entity.hadlesList) {
+      if (expected == DRW::NoHandle)
+        return false;
+      const auto vertexIt = vertexByHandle.find(expected);
+      if (vertexIt == vertexByHandle.end() ||
+          !validateStagedFrame(vertexIt->second->frame) ||
+          !ordered.insert(vertexIt->second).second) {
+        return false;
+      }
+      prepared.orderedVertices.push_back(vertexIt->second);
+    }
+  } catch (...) {
+    return false;
   }
   const auto rollbackMarkers = [this, &prepared, sequenceHandle]() {
     for (const std::uint32_t child : prepared.claimedChildHandles)
@@ -6728,7 +6741,6 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
   std::uint64_t startPos = offset;
   bool end = false;
   bool sawDataGroup = false;
-  std::uint16_t terminatorCrc = 0;
   std::vector<std::uint8_t> tmpByteStr;
   /* According to Open Design Specification for .dwg files Version 5.4.1
    * chapter 23.1 (page 251), section list is terminated by empty section
@@ -6798,18 +6810,20 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
             (locationDelta > 0 &&
              lastLoc >
                  std::numeric_limits<std::int64_t>::max() - locationDelta);
+        // Handles are 64 bits wide in the format, and some writers use the
+        // upper bits (e.g. 0x7B29B9BCCA5416D5). Objects and handle references
+        // are keyed by the low 32 bits throughout (dwgHandle::ref), so the map
+        // is too; a collision of two low halves is rejected below.
         if (!buff.isGood() || buff.getPosition() <= prevPos ||
             encodedHandleDelta == 0 ||
-            encodedHandleDelta > std::numeric_limits<std::uint32_t>::max() ||
-            lastHandle > std::numeric_limits<std::uint32_t>::max() -
+            lastHandle > std::numeric_limits<std::uint64_t>::max() -
                              encodedHandleDelta ||
             locationOverflow) {
           recordFailure(DwgIntegrityCheckKind::ObjectMapProgress,
                         startPos + prevPos, true);
           return false;
         }
-        const auto handleDelta = static_cast<std::uint32_t>(encodedHandleDelta);
-        lastHandle += handleDelta;
+        lastHandle += encodedHandleDelta;
         lastLoc += locationDelta;
         DRW_DBG("object map lastHandle= ");
         DRW_DBGH(static_cast<std::uint32_t>(lastHandle));
@@ -6821,7 +6835,7 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
                         startPos + prevPos, true);
           return false;
         }
-        if (lastHandle == 0 || lastLoc < 0 ||
+        if (static_cast<std::uint32_t>(lastHandle) == 0 || lastLoc < 0 ||
             lastLoc > std::numeric_limits<std::uint32_t>::max() ||
             (locationLimit != std::numeric_limits<std::uint64_t>::max() &&
              static_cast<std::uint64_t>(lastLoc) >= locationLimit)) {
@@ -6872,8 +6886,6 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
                     crcRead, crcCalc, true);
       return false;
     }
-    if (end)
-      terminatorCrc = crcCalc;
     startPos = dbuf->getPosition();
   }
 
@@ -6882,31 +6894,14 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
     return false;
   }
 
-  // Some R2010 files retain a duplicate empty-page trailer after the
-  // HANDLES terminator, inside the section's declared decompressed size.
-  // Accept only a second terminator with the checksum calculated for 00 02;
-  // arbitrary trailing bytes remain an error.
-  if (maxPos - startPos == 4) {
-    const std::array<std::uint8_t, 4> trailer = {
-        dbuf->getRawChar8(), dbuf->getRawChar8(), dbuf->getRawChar8(),
-        dbuf->getRawChar8()};
-    if (!dbuf->isGood()) {
-      recordFailure(DwgIntegrityCheckKind::ObjectMapProgress, startPos, true);
-      return false;
-    }
-    const std::uint16_t trailerCrc =
-        static_cast<std::uint16_t>(trailer[2] << 8 | trailer[3]);
-    if (trailer[0] == 0 && trailer[1] == 2 && trailerCrc == terminatorCrc) {
-      startPos = maxPos;
-    } else {
-      recordFailure(DwgIntegrityCheckKind::ObjectMapCrc, startPos, true);
-      return false;
-    }
-  }
+  // The map ends with its terminator, an empty group whose CRC was checked
+  // above. Bytes after it, up to the end of the section, are padding: R2004+
+  // files hold 1 to several hundred bytes there (some R2010 files a second
+  // terminator). LibreDWG ignores them too.
   if (startPos != maxPos) {
-    recordFailure(DwgIntegrityCheckKind::ObjectMapProgress, startPos, true,
-                  maxPos, startPos, true);
-    return false;
+    DRW_DBG("object map: ");
+    DRW_DBG(maxPos - startPos);
+    DRW_DBG(" bytes after the terminator ignored\n");
   }
   const auto objectMapSize = ObjectMap.size();
   const auto stagedMapSize = stagedMap.size();
@@ -7166,28 +7161,23 @@ bool dwgReader::readDwgTables(DRW_Header &hdr, dwgBuffer *dbuf,
     // schema; they are not the standard object owner/reactor tail.
     return true;
   };
-  // Every handle a control lists is claimed exactly once across all controls,
-  // and a listed record must exist: a table whose control names a record the
-  // file does not hold is inconsistent, and every reference to that record
-  // (an entity's layer, style or linetype, a dimension's style) would resolve
-  // to nothing without a word, so the phase fails.
+  // Every handle a control lists is claimed exactly once across all controls.
+  // A listed record that the file does not hold is an erased record its
+  // control still lists: it is skipped and reported as an integrity warning
+  // (recordDanglingControlHandle), in every table. Extruder2.dwg (AC1018)
+  // lists 62 entries in its BLOCK_CONTROL, one of them (0x64FD) carried by no
+  // object; in a corpus of 36000 files, 40 more list erased records in their
+  // LAYER, LTYPE, STYLE or viewport entity header controls, and failing the
+  // whole drawing for that loses everything to protect nothing. An entity
+  // that names an erased layer, style or linetype resolves to nothing, as for
+  // any reference to a missing record.
   //
-  // The one exception, `skipAbsent`, is the block table, on the evidence of
-  // one file. Extruder2.dwg (AC1018) lists 62 entries in its BLOCK_CONTROL:
-  // 58 block records, three null handles (dropped when the control is
-  // decoded), and 0x64FD, which no object of the file carries; the file holds
-  // 60 BLOCK_HEADER objects, and it also holds the BLOCK, ENDBLK and contents
-  // of 40 further block records that do not exist (see the entity sweep).
-  // Nothing live refers to an erased block record, so its entry is skipped and
-  // reported: an integrity diagnostic, and the count of
-  // dwgRW::getDanglingBlockRecords(). An INSERT that does place such a record
+  // For the block table, the erased records are also counted by
+  // dwgRW::getDanglingBlockRecords(); an INSERT that does place such a record
   // is a live reference to nothing and is rejected by the entity reader. The
-  // exception covers ordinary entries only: the model and paper space records
-  // are listed apart from the counted entries (phantomHandles), and a drawing
-  // that lacks one is not a drawing with an erased block, so it fails. No
-  // file supports the same tolerance for another table, and it would hide
-  // damage there: an object that names an erased layer, style or linetype
-  // would be moved to the default one with no report.
+  // model and paper space records are listed apart from the counted entries
+  // (phantomHandles), and a drawing that lacks one is not a drawing with an
+  // erased block, so it fails.
   //
   // A handle another control already claimed, or that names a control object
   // another table already consumed, is a contradiction between two owners and
@@ -7198,19 +7188,13 @@ bool dwgReader::readDwgTables(DRW_Header &hdr, dwgBuffer *dbuf,
       hdr.vportCtrl,    hdr.blockCtrl,  hdr.appidCtrl, hdr.viewCtrl,
       hdr.ucsCtrl,      hdr.vpEntHeaderCtrl};
   const auto claimControlHandles = [&](const DRW_ObjControl &control,
-                                       bool skipAbsent = false) {
+                                       bool blockTable = false) {
     for (const std::uint32_t handle : control.handlesList) {
       if (!claimedTableHandles.insert(handle).second) {
         return false;
       }
       if (ObjectMap.find(handle) != ObjectMap.end())
         continue;
-      if (!skipAbsent) {
-        DRW_DBG("WARNING: control handle not found ");
-        DRW_DBGH(handle);
-        DRW_DBG("\n");
-        return false;
-      }
       if (controlObjectHandles.find(handle) != controlObjectHandles.end()) {
         DRW_DBG("WARNING: control handle already consumed ");
         DRW_DBGH(handle);
@@ -7225,13 +7209,15 @@ bool dwgReader::readDwgTables(DRW_Header &hdr, dwgBuffer *dbuf,
         DRW_DBG("\n");
         return false;
       }
-      DRW_DBG("WARNING: block control lists an absent (erased) record ");
+      DRW_DBG("WARNING: control lists an absent (erased) record ");
       DRW_DBGH(handle);
       DRW_DBG("\n");
-      try {
-        absentBlockRecords.push_back(handle);
-      } catch (...) {
-        return false;
+      if (blockTable) {
+        try {
+          absentBlockRecords.push_back(handle);
+        } catch (...) {
+          return false;
+        }
       }
       recordDanglingControlHandle(control.handle, handle);
     }
@@ -7678,7 +7664,7 @@ bool dwgReader::readDwgTables(DRW_Header &hdr, dwgBuffer *dbuf,
     eraseObject(mit);
     DRW_ObjControl blockControl;
     ret2 = parseControl(oc, kBlockTable, blockControl);
-    ret2 = ret2 && claimControlHandles(blockControl, /*skipAbsent=*/true);
+    ret2 = ret2 && claimControlHandles(blockControl, /*blockTable=*/true);
     ret2 = ret2 && stageControlReceipt(oc, kBlockTable, blockControl);
     if (!ret2) {
       blockControl.handlesList.clear();
@@ -10310,14 +10296,15 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
               dwgBuffer handleBuffer = buff.forkIndependent();
               ownerKnown = ownerProbe.readLegacyOwnerHandle(handleBuffer, owner);
             }
-            if (ownerKnown && blockRecordmap.find(owner) ==
-                                  blockRecordmap.end()) {
+            if (ownerKnown) {
               // The owner names no BLOCK_RECORD of the drawing (an erased
-              // record whose entities were left in the file), so the entity
-              // belongs nowhere. It is rejected on its own and counted;
-              // the sweep, not this read, decides what that means for the
-              // file. An owner that exists but does not list the entity, or
-              // that cannot be read, stays a structural mismatch below.
+              // record whose entities were left in the file), or one whose
+              // entity list does not hold the entity (an erased entity left
+              // in the file; AutoCAD reaches entities through that list
+              // only). Either way the entity belongs nowhere: it is rejected
+              // on its own and counted; the sweep, not this read, decides
+              // what that means for the file. An owner that cannot be read
+              // stays a structural mismatch below.
               if (m_orphanedEntityRejections !=
                   std::numeric_limits<std::uint64_t>::max())
                 ++m_orphanedEntityRejections;
@@ -11803,14 +11790,18 @@ bool dwgReader::readDwgObject(dwgBuffer *dbuf, objHandle &obj,
       return failStructural();
     }
     if (classification.route == DwgFrameClassification::Route::BlockDelimiter) {
-      recordObjectFrameFailure(obj, offsetSpace);
-      DRW_DBG(" Warning: readDwgObject, misplaced block delimiter\n");
-      return failStructural();
+      // A BLOCK or ENDBLK frame that no block record claimed is left over
+      // from an erased block record (common in AutoCAD files). It holds no
+      // geometry: skip it like any other object that cannot be read.
+      DRW_DBG(" Warning: readDwgObject, block delimiter without block record\n");
+      return false;
     }
     if (classification.route != DwgFrameClassification::Route::Object) {
-      recordObjectFrameFailure(obj, offsetSpace);
-      DRW_DBG(" Warning: readDwgObject, object frame routed as entity\n");
-      return failStructural();
+      // Frames that no earlier phase claimed, e.g. APPID or LAYER records
+      // that their table control no longer lists (erased): skip them like
+      // any other object that cannot be read.
+      DRW_DBG(" Warning: readDwgObject, unclaimed frame routed as entity\n");
+      return false;
     }
 
     const std::uint32_t bs = frame.bodyBitSize();

@@ -3491,6 +3491,11 @@ void DRW_LType::update(){
         }
     }
     size = static_cast<int>(path.size());
+    // Some writers declare more dash elements (73) than they write (49),
+    // e.g. 73 = 1 without a 49 for CONTINUOUS. Keep the dashes written, as
+    // AutoCAD and ezdxf do, instead of rejecting the whole LTYPE table.
+    if (declaredSize > size)
+        declaredSize = size;
     double total = 0.0;
     for (double value : path)
         total += std::fabs(value);
@@ -4451,7 +4456,9 @@ bool DRW_Textstyle::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t
     height = parsedHeight;
     width = parsedWidth;
     oblique = parsedOblique;
-    genFlag = static_cast<int>(parsedGenFlag);
+    // Only 2 (backward) and 4 (upside down) are defined; some writers set
+    // other bits (e.g. 0x40), which say nothing about the text.
+    genFlag = static_cast<int>(parsedGenFlag) & 0x06;
     lastHeight = parsedLastHeight;
     font = std::move(parsedFont);
     bigFont = std::move(parsedBigFont);
@@ -6618,7 +6625,9 @@ bool DRW_Layer::validatePayloadFields() const {
         && (color24 == -1 || (color24 >= 0 && color24 <= 0xFFFFFF))
         && static_cast<int>(lWeight) >= 0
         && static_cast<int>(lWeight) <= DRW_LW_Conv::widthDefault
-        && flags >= 0 && (flags & ~0x5F) == 0
+        // 1 frozen, 2 frozen in new viewports, 4 locked, 8 plot (DWG), 16
+        // xref-dependent, 32 xref resolved (DXF, with 16), 64 referenced.
+        && flags >= 0 && (flags & ~0x7F) == 0
         && dwgSafety::validReactorCount(numReactors)
         && reactorHandles.size() <= dwgSafety::MaxReactorCount
         && xDictFlag <= 1;

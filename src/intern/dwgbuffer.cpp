@@ -621,16 +621,19 @@ std::uint64_t dwgBuffer::getRawLong64(){
 
 /**Reads modular unsigned int, char based, compressed form. **/
 std::uint64_t dwgBuffer::getUModularChar(){
+    // Up to ten bytes: object-map handle offsets can use all 64 handle bits.
     std::uint64_t result = 0;
-    std::uint64_t multiplier = 1;
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 10; ++i) {
         const std::uint8_t b = getRawChar8();
         if (!isGood())
             return result;
-        result += static_cast<std::uint64_t>(b & 0x7F) * multiplier;
+        const std::uint64_t bits = b & 0x7F;
+        // The tenth byte holds bit 63 only.
+        if (i == 9 && (bits > 1 || (b & 0x80) != 0))
+            break;
+        result |= bits << (7 * i);
         if ((b & 0x80) == 0)
             return result;
-        multiplier *= 128;
     }
     invalidate();
     return result;
@@ -711,18 +714,14 @@ dwgHandle dwgBuffer::getOffsetHandle(std::uint64_t href){ //H
     dwgHandle hl = getHandle();
     if (!isGood())
         return hl;
+    // href is the low 32 bits of the object's handle (dwgHandle::ref), while
+    // files with wide handles (e.g. 0x....4754E3B4) give the offset to the
+    // full 64-bit handle. The arithmetic wraps around, which keeps the low 32
+    // bits of the result exact: those are what references are resolved by.
     if (hl.code == 0x0C) {
-        if (hl.ref64 > href) {
-            invalidate();
-            return hl;
-        }
         hl.ref64 = href - hl.ref64;
         hl.code = 7;
     } else if (hl.code == 0x0A) {
-        if (hl.ref64 > std::numeric_limits<std::uint64_t>::max() - href) {
-            invalidate();
-            return hl;
-        }
         hl.ref64 = href + hl.ref64;
         hl.code = 7;
     } else if (hl.code == 0x08) {

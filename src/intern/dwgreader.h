@@ -941,6 +941,29 @@ protected:
     DwgStagedFrame frame;
     std::vector<StagedVertexState> vertices;
 
+    // Whether the POLYLINE declares child / has staged a VERTEX handle. The
+    // indexes follow entity.hadlesList and vertices as they grow (neither
+    // loses elements while the state is pending): searching the lists for
+    // every VERTEX was quadratic, minutes for a mesh of 10^5 vertices.
+    // May throw std::bad_alloc.
+    bool declares(std::uint32_t child) const {
+      if (m_declaredIndexed != entity.hadlesList.size()) { // a std::list
+        m_declared.clear();
+        m_declared.insert(entity.hadlesList.cbegin(), entity.hadlesList.cend());
+        m_declaredIndexed = entity.hadlesList.size();
+      }
+      return m_declared.count(child) != 0;
+    }
+    bool hasStaged(std::uint32_t handle) const {
+      for (; m_stagedIndexed < vertices.size(); ++m_stagedIndexed)
+        m_staged.insert(vertices[m_stagedIndexed].entity.handle);
+      return m_staged.count(handle) != 0;
+    }
+    mutable std::unordered_set<std::uint32_t> m_declared;
+    mutable std::size_t m_declaredIndexed{0};
+    mutable std::unordered_set<std::uint32_t> m_staged;
+    mutable std::size_t m_stagedIndexed{0};
+
     PendingPolylineState() = default;
     PendingPolylineState(const PendingPolylineState &) = delete;
     PendingPolylineState &operator=(const PendingPolylineState &) = delete;

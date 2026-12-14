@@ -33,25 +33,37 @@
 
 namespace {
 
-bool parseDxfHandle(const std::string &text, std::uint32_t &value) {
-    if (text.empty())
-        return false;
-    const char *begin = text.data();
-    const char *end = begin + text.size();
-    const auto result = std::from_chars(begin, end, value, 16);
-    return result.ec == std::errc{} && result.ptr == end;
+// Some writers right-align handles like numbers ("  3"): ignore the blanks
+// around a handle, as AutoCAD and ezdxf do.
+std::string_view trimDxfHandle(const std::string &text) {
+    std::string_view view(text);
+    while (!view.empty() && (view.front() == ' ' || view.front() == '\t'))
+        view.remove_prefix(1);
+    while (!view.empty() && (view.back() == ' ' || view.back() == '\t'))
+        view.remove_suffix(1);
+    return view;
 }
 
 bool parseDxfHandleLexeme(const std::string &text, std::uint64_t &value) {
     // A DWG handle is at most eight bytes. Preserve that width for raw DXF
-    // replay, but do not let a value outside the typed 32-bit model leak into
-    // ordinary object/entity readers.
-    if (text.empty() || text.size() > 16)
+    // replay; the typed readers use parseDxfHandle().
+    const std::string_view handle = trimDxfHandle(text);
+    if (handle.empty() || handle.size() > 16)
         return false;
-    const char *begin = text.data();
-    const char *end = begin + text.size();
+    const char *begin = handle.data();
+    const char *end = begin + handle.size();
     const auto result = std::from_chars(begin, end, value, 16);
     return result.ec == std::errc{} && result.ptr == end;
+}
+
+// The low 32 bits of a handle, as the DWG reader keys objects and references
+// (dwgHandle::ref): some writers use all 64 bits (e.g. 1871802FCBBCFD0B).
+bool parseDxfHandle(const std::string &text, std::uint32_t &value) {
+    std::uint64_t wide = 0;
+    if (!parseDxfHandleLexeme(text, wide))
+        return false;
+    value = static_cast<std::uint32_t>(wide);
+    return true;
 }
 
 bool isDxfHexString(const std::string &text) {
@@ -422,9 +434,9 @@ bool dxfReader::readRec(int *codeData) {
     // Code 5 is intentionally excluded: DIMSTYLE uses it for a block-name
     // string in valid files. All other pointer/handle ranges are unambiguous.
     if (isUnambiguousDxfHandleCode(code)) {
-        const bool validHandle = m_allowWideHandleLexemes
-            ? isValidHandleLexeme()
-            : isValidHandleString();
+        // Any well-formed handle of up to 64 bits: the readers get its low 32
+        // bits from getHandleString() (see parseDxfHandle).
+        const bool validHandle = isValidHandleLexeme();
         const bool dimstyleName = m_allowDimstyleNames
             && (code == 340 || (code > 340 && code <= 344 && strData.empty()));
         if (!validHandle && !dimstyleName) {

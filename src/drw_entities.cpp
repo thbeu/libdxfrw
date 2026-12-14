@@ -144,6 +144,18 @@ bool decodeHexBytes(const std::string& hex, std::vector<std::uint8_t>& out) {
     return true;
 }
 
+// Capacity to reserve for newSize bytes: at least double the current one
+// (up to maxSize), so that appending chunk by chunk stays linear. Reserving
+// exactly newSize copied the whole payload for every 310 chunk: an OLE2FRAME
+// of tens of MB took minutes.
+std::size_t grownCapacity(std::size_t capacity, std::size_t newSize, std::size_t maxSize) {
+    if (newSize <= capacity)
+        return capacity;
+    const std::size_t limit = std::min(maxSize, static_cast<std::size_t>(std::numeric_limits<int>::max()));
+    const std::size_t doubled = capacity > limit / 2 ? limit : capacity * 2;
+    return std::max(newSize, doubled);
+}
+
 bool appendBytesChecked(std::vector<std::uint8_t>& destination,
                         const std::vector<std::uint8_t>& bytes,
                         std::size_t maxSize) {
@@ -152,7 +164,8 @@ bool appendBytesChecked(std::vector<std::uint8_t>& destination,
         return false;
     const std::size_t newSize = destination.size() + bytes.size();
     if (newSize > static_cast<std::size_t>(std::numeric_limits<int>::max())
-        || !DRW::reserve(destination, static_cast<int>(newSize)))
+        || !DRW::reserve(destination, static_cast<int>(
+               grownCapacity(destination.capacity(), newSize, maxSize))))
         return false;
     try {
         destination.insert(destination.end(), bytes.begin(), bytes.end());
@@ -170,7 +183,8 @@ bool appendTextBytesChecked(std::vector<std::uint8_t>& destination,
         return false;
     const std::size_t newSize = destination.size() + text.size();
     if (newSize > static_cast<std::size_t>(std::numeric_limits<int>::max())
-        || !DRW::reserve(destination, static_cast<int>(newSize)))
+        || !DRW::reserve(destination, static_cast<int>(
+               grownCapacity(destination.capacity(), newSize, maxSize))))
         return false;
     try {
         destination.insert(destination.end(), text.begin(), text.end());

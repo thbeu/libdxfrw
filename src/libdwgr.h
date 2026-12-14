@@ -137,18 +137,17 @@ enum class DwgIntegrityCheckKind : std::uint8_t {
     ObjectMapDuplicateOffset,
     ObjectFrameBounds,
     FrameLedgerTransition,
-    /// The BLOCK_CONTROL object lists a block record that has no entry in the
-    /// object map: an erased record that the producer left in the list. Always
-    /// a Warning; the entry is skipped and every other record of the table is
+    /// A table control object lists a record that has no entry in the object
+    /// map: an erased record that the producer left in the list. Always a
+    /// Warning; the entry is skipped and every other record of the table is
     /// read normally. `logicalHandle` is the absent record and `expected` is
-    /// the handle of the control. Only an ordinary entry of the block table is
-    /// tolerated: a missing model or paper space record, and a record that
-    /// any other table control lists and the object map lacks, fail the table
-    /// phase.
+    /// the handle of the control. A missing model or paper space record of
+    /// the block table still fails the table phase.
     TableControlDanglingHandle,
     /// The entity sweep rejected an entity whose owner handle names no
-    /// BLOCK_RECORD of the drawing: an erased block record whose entities were
-    /// left in the file. Always a Warning; the entity is not published and is
+    /// BLOCK_RECORD of the drawing (an erased block record whose entities were
+    /// left in the file), or one whose entity list does not hold it (an erased
+    /// entity left in the file). Always a Warning; the entity is not published and is
     /// counted as an entity parse failure. `logicalHandle` is the entity,
     /// `fileOffset` its frame and `expected` the absent owner. An INSERT or
     /// POLYLINE with children is classified as one entity: its ATTRIB, VERTEX
