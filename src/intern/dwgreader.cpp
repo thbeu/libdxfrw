@@ -321,9 +321,7 @@ void reserveGrowth(std::unordered_set<K, H, E, A> &values,
 }  // namespace
 
 bool dwgReader::DwgBlockJournalOutput::reserve(std::size_t eventCount) {
-  if (eventCount >
-      static_cast<std::size_t>(dwgSafety::MaxBlockJournalEventCount) -
-          m_events.size()) {
+  if (eventCount > m_reader.blockJournalEventLimit() - m_events.size()) {
     return false;
   }
   try {
@@ -349,9 +347,7 @@ std::size_t dwgReader::DwgBlockJournalOutput::size() const noexcept {
 }
 
 bool dwgReader::DwgBlockJournalOutput::append(std::unique_ptr<Event> event) {
-  if (event == nullptr ||
-      m_events.size() >=
-          static_cast<std::size_t>(dwgSafety::MaxBlockJournalEventCount)) {
+  if (event == nullptr || m_events.size() >= m_reader.blockJournalEventLimit()) {
     throw std::length_error("DWG block journal event limit exceeded");
   }
   m_events.push_back(std::move(event));
@@ -380,8 +376,7 @@ bool dwgReader::DwgBlockScopeTransaction::reserveAdmission(
 bool dwgReader::DwgBlockScopeTransaction::reserveAdmissionImpl(
     std::size_t sourceCount, std::size_t eventCount,
     std::uint64_t bodyByteCount, bool consumeFailurePoint) {
-  const std::size_t maxSources =
-      static_cast<std::size_t>(dwgSafety::MaxOwnedObjectCount) + 2u;
+  const std::size_t maxSources = m_reader.blockJournalSourceLimit();
   if (m_finished ||
       (consumeFailurePoint &&
        m_reader.consumeBlockJournalReservationFailurePointForTest()) ||
@@ -6791,6 +6786,8 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
       std::int64_t lastLoc = 0;
       // read data
       while (buff.getPosition() < pageSize) {
+        if (!pollCancel())
+          return false;
         std::uint64_t prevPos = buff.getPosition();
         const std::uint64_t encodedHandleDelta = buff.getUModularChar();
         const std::int64_t locationDelta = buff.getModularChar();
@@ -6955,7 +6952,38 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
   m_dwgSourceFrameIndexes = std::move(stagedFrameIndexes);
   m_dwgFrameCoverageStatus = DRW_DwgFrameCoverageStatus::InProgress;
   m_dwgFrameCoveragePublished = false;
+  m_objectMapSize = ObjectMap.size();
   return true;
+}
+
+bool dwgReader::pollCancel() {
+  if (m_cancelled)
+    return false;
+  if (++m_progressPolls % kProgressInterval == 0 && m_progress != nullptr &&
+      *m_progress && !(*m_progress)(m_progressDone, m_objectMapSize)) {
+    m_cancelled = true;
+  }
+  return !m_cancelled;
+}
+
+bool dwgReader::noteObjectProgress() {
+  ++m_progressDone;
+  return pollCancel();
+}
+
+std::size_t dwgReader::blockJournalSourceLimit() const noexcept {
+  // Keeps blockJournalEventLimit() from overflowing a 32-bit size_t.
+  constexpr std::uint64_t maxObjects =
+      ((std::numeric_limits<std::size_t>::max)() - 4u) / 3u;
+  const std::uint64_t objects = (std::min)(
+      (std::max)(static_cast<std::uint64_t>(dwgSafety::MaxOwnedObjectCount),
+                 m_objectMapSize),
+      maxObjects);
+  return static_cast<std::size_t>(objects) + 2u;
+}
+
+std::size_t dwgReader::blockJournalEventLimit() const noexcept {
+  return (blockJournalSourceLimit() - 2u) * 3u + 4u;
 }
 
 /*********** objects ************************/
@@ -8044,8 +8072,11 @@ bool dwgReader::readDwgBlocks(DRW_Interface &intfa, dwgBuffer *dbuf,
     claimHandle(record, record->block);
     claimHandle(record, record->endBlock);
     if (version > DRW::AC1015) {
-      for (const std::uint32_t handle : record->entMap)
+      for (const std::uint32_t handle : record->entMap) {
+        if (!pollCancel())
+          return false;
         claimHandle(record, handle);
+      }
     }
   }
   if (!invalidOwnershipRecords.empty()) {
@@ -8101,6 +8132,8 @@ bool dwgReader::readDwgBlocks(DRW_Interface &intfa, dwgBuffer *dbuf,
   }
 
   for (auto it = blockRecordmap.begin(); it != blockRecordmap.end(); ++it) {
+    if (m_cancelled)
+      return false;
     DRW_Block_Record *bkr = it->second;
     if (invalidOwnershipRecords.find(bkr) != invalidOwnershipRecords.end())
       continue;
@@ -8512,6 +8545,10 @@ bool dwgReader::readDwgBlocks(DRW_Interface &intfa, dwgBuffer *dbuf,
 
       if (!journalled) {
         (void)transaction.abort();
+        // A cancelled read fails as a whole: quarantining the block's
+        // entities one by one would only delay the return.
+        if (m_cancelled)
+          return false;
         if (hasPendingCompoundStateForBlock(*bkr))
           (void)abandonStagedCompoundState();
         if (m_entityFailureDiagnostics.size() == entityDiagnosticsBefore) {
@@ -8656,6 +8693,8 @@ bool dwgReader::readDwgBlocks(DRW_Interface &intfa, dwgBuffer *dbuf,
     }
 
     if (blockScopeFailure) {
+      if (m_cancelled)
+        return false;
       if (m_entityFailureDiagnostics.size() == entityDiagnosticsBefore) {
         recordBlockFailure(*bkr, bkr->handle, -1,
                            DwgEntityFailurePhase::BlockFinalize);
@@ -8842,6 +8881,10 @@ bool dwgReader::walkBlockRecordEntities(DRW_Block_Record *bkr, dwgBuffer *dbuf,
       std::uint32_t nextH = bkr->firstEH;
       std::unordered_set<std::uint32_t> visitedHandles;
       while (nextH != 0) {
+        if (!noteObjectProgress()) {
+          ret = false;
+          break;
+        }
         if (!visitedHandles.insert(nextH).second) {
           // R13-R2000 stores ownership as a next_entity chain.  A
           // corrupt cycle must not hang the reader indefinitely.
@@ -8929,6 +8972,10 @@ bool dwgReader::walkBlockRecordEntities(DRW_Block_Record *bkr, dwgBuffer *dbuf,
       }
     } else { // 2004+
       for (auto it = bkr->entMap.begin(); it != bkr->entMap.end(); ++it) {
+        if (!noteObjectProgress()) {
+          ret = false;
+          break;
+        }
         std::uint32_t nextH = *it;
         if (m_quarantinedEntityHandles.find(nextH) !=
             m_quarantinedEntityHandles.end())
@@ -9088,7 +9135,8 @@ bool dwgReader::walkJournalledBlockRecordEntities(
     handles.reserve(bkr->entMap.size());
     std::size_t rejectedGroups = 0;
     for (const std::uint32_t handle : bkr->entMap) {
-      if (handle == DRW::NoHandle || !handles.insert(handle).second) {
+      if (handle == DRW::NoHandle || !handles.insert(handle).second ||
+          !noteObjectProgress()) {
         restoreState();
         return false;
       }
@@ -9663,6 +9711,8 @@ dwgReader::DwgOwnershipPreflight dwgReader::preflightMappedPolylineOwnership(
       if (block == nullptr)
         continue;
       for (const std::uint32_t parentHandle : block->entMap) {
+        if (!pollCancel())
+          return DwgOwnershipPreflight::Structural;
         const auto objectIt = ObjectMap.find(parentHandle);
         if (objectIt == ObjectMap.end())
           continue;
@@ -9857,6 +9907,10 @@ bool dwgReader::readDwgEntities(DRW_Interface &intfa, dwgBuffer *dbuf,
     std::sort(sweepOrder.begin(), sweepOrder.end());
   }
   while (!ObjectMap.empty()) {
+    if (!noteObjectProgress()) {
+      structuralFailure = true;
+      break;
+    }
     auto itB = ObjectMap.end();
     if (parentsFirst) {
       while (itB == ObjectMap.end() && sweepPos < sweepOrder.size())
@@ -11549,6 +11603,10 @@ bool dwgReader::readDwgObjects(DRW_Interface &intfa, dwgBuffer *dbuf,
   // record cannot corrupt the next. Mirrors readDwgEntities resilience.
   size_t failures = 0;
   while (!objObjectMap.empty()) {
+    if (!noteObjectProgress()) {
+      structuralFailure = true;
+      break;
+    }
     auto itB = objObjectMap.begin();
     if (m_quarantinedEntityHandles.find(itB->first) !=
         m_quarantinedEntityHandles.end()) {

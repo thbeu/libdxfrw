@@ -36,10 +36,6 @@ constexpr std::uint32_t MaxReactorCount = 1000000;
 // handle sequences. Keep the allocation ceiling aligned with reactor lists;
 // the enclosing object-body bound remains the primary format limit.
 constexpr std::uint32_t MaxOwnedObjectCount = 1000000;
-// Journalled BLOCK delivery can emit a typed/raw pair plus a receipt per
-// source, with separate semantic and receipt events for both delimiters.
-constexpr std::uint32_t MaxBlockJournalEventCount =
-    MaxOwnedObjectCount * 3u + 4u;
 // EED chunks and their item streams are length-delimited by the DWG format,
 // but a file may repeat them until the enclosing object ends. These limits
 // bound the staged representation without changing the wire types.

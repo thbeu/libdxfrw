@@ -691,6 +691,16 @@ public:
     const std::vector<std::string>& getLtypeNameOrder() const { return m_ltypeNameOrder; }
 bool testReader();
     void setDebug(DRW::DebugLevel lvl);
+    /** Reports the progress of read() and readBuffer(): called every few
+     * thousand entities and objects with the number read so far and the
+     * number of objects in the file (0 while the object map is read). Return
+     * false to stop reading; the read then fails. Pass an empty function to
+     * stop the reports. Select before reading.
+     */
+    using ProgressCallback = std::function<bool(std::uint64_t done, std::uint64_t total)>;
+    void setProgressCallback(ProgressCallback callback) {
+        m_progressCallback = std::move(callback);
+    }
 
     friend class dwgReader;
 
@@ -821,6 +831,7 @@ private:
     /// reader.reset() so the getters work post-read.
     std::vector<std::string> m_layerNameOrder;
     std::vector<std::string> m_ltypeNameOrder;
+    ProgressCallback m_progressCallback;
     WriteSkipCounters m_writeSkipCounters;
     std::map<std::string, std::size_t> m_leftOut;
     std::size_t m_successfulEntityWrites { 0 };

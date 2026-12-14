@@ -22,6 +22,7 @@
 #include "dwgsafety.h"
 #include "dwgutil.h"
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <list>
 #include <memory>
@@ -256,7 +257,39 @@ public:
   }
   virtual ~dwgReader();
 
+  using ProgressCallback =
+      std::function<bool(std::uint64_t done, std::uint64_t total)>;
+  //! Calls *callback (not owned; may be null) every kProgressInterval
+  //! entities and objects read, with the number read and the number of
+  //! objects in the file (0 until the object map is read), and as often
+  //! during the long loops that read no entity. When it returns false,
+  //! reading stops: the loop ends and the read fails.
+  void setProgress(const ProgressCallback *callback) { m_progress = callback; }
+
 protected:
+  //! Reports the progress every kProgressInterval calls. False once the read
+  //! is cancelled.
+  bool pollCancel();
+  //! Counts an entity or object as read, then pollCancel().
+  bool noteObjectProgress();
+
+  static constexpr std::uint64_t kProgressInterval = 4096;
+  const ProgressCallback *m_progress{nullptr};
+  std::uint64_t m_progressPolls{0};
+  std::uint64_t m_progressDone{0};
+  bool m_cancelled{false};
+
+  //! Objects in the object map once it is read, else 0.
+  std::uint64_t m_objectMapSize{0};
+  //! Sources one block journal may hold: dwgSafety::MaxOwnedObjectCount, or
+  //! the number of objects in the file if that is larger (every source is a
+  //! frame of the object map, so the file itself bounds the count), plus the
+  //! BLOCK and ENDBLK delimiters.
+  std::size_t blockJournalSourceLimit() const noexcept;
+  //! Events one block journal may hold: a typed/raw pair plus a receipt per
+  //! source, with separate semantic and receipt events for both delimiters.
+  std::size_t blockJournalEventLimit() const noexcept;
+
   struct DwgSourceFrameLease;
   struct DwgFramePublicationArtifacts {
     constexpr DwgFramePublicationArtifacts(

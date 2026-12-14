@@ -734,6 +734,7 @@ bool dwgRW::readInstalledReader() {
         return false;
     }
 
+    reader->setProgress(&m_progressCallback);
     bool isOk = reader->readMetaData();
     if (isOk) {
         isOk = reader->readFileHeader();
