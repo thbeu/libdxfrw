@@ -23,7 +23,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <cassert>
@@ -8145,50 +8147,67 @@ int acdsHexNibble(char c) {
     return 0;
 }
 
-// Hands every ACDSRECORD of an ACDSDATA section to the interface. A record
+// Hands every ACDSRECORD of an ACDSDATA section to the interface as soon as
+// the record is read, so that the section need not be kept whole. A record
 // names its owning entity in group 320 and carries the ASM_Data payload as hex
-// text in group 310, after group 2 "ASM_Data". Other records are skipped.
-void dispatchAcdsDataRecords(const DRW_RawDxfSection& section,
-                             DRW_Interface& iface) {
-    bool inRecord = false;
-    bool inAsmData = false;
-    std::string entityHandle;
-    std::string hexData;
-    const auto finishRecord = [&]() {
-        if (inRecord && !entityHandle.empty() && !hexData.empty()) {
-            std::vector<unsigned char> bytes;
-            bytes.reserve(hexData.size() / 2);
-            for (std::size_t i = 0; i + 1 < hexData.size(); i += 2)
-                bytes.push_back(static_cast<unsigned char>(
-                    (acdsHexNibble(hexData[i]) << 4)
-                    | acdsHexNibble(hexData[i + 1])));
-            iface.addAcdsData(entityHandle, bytes);
-        }
-        inRecord = false;
-        inAsmData = false;
-        entityHandle.clear();
-        hexData.clear();
-    };
-    for (const DRW_Variant& value : section.m_groups) {
+// text in group 310, after group 2 "ASM_Data". Other records are skipped, and
+// so is a payload over kMaxDxfBinaryPayloadBytes.
+class AcdsRecordDispatcher {
+public:
+    explicit AcdsRecordDispatcher(DRW_Interface& iface) : m_iface(iface) {}
+
+    void add(const DRW_Variant& value) {
         if (value.code() == 0) {
             finishRecord();
-            inRecord = value.type() == DRW_Variant::STRING
-                       && dxfKeywordEquals(value.c_str(), "ACDSRECORD");
-            continue;
+            m_inRecord = value.type() == DRW_Variant::STRING
+                         && dxfKeywordEquals(value.c_str(), "ACDSRECORD");
+            return;
         }
-        if (!inRecord || value.type() != DRW_Variant::STRING)
-            continue;
+        if (!m_inRecord || value.type() != DRW_Variant::STRING)
+            return;
         if (value.code() == 320) {
-            entityHandle = value.c_str();
+            m_entityHandle = value.c_str();
         } else if (value.code() == 2) {
             if (dxfKeywordEquals(value.c_str(), "ASM_Data"))
-                inAsmData = true;
-        } else if (value.code() == 310 && inAsmData) {
-            hexData += value.c_str();
+                m_inAsmData = true;
+        } else if (value.code() == 310 && m_inAsmData && !m_tooLarge) {
+            const char* hex = value.c_str();
+            if (m_hexData.size() + std::strlen(hex)
+                > 2 * DRW::kMaxDxfBinaryPayloadBytes) {
+                m_tooLarge = true;
+                std::string().swap(m_hexData);
+            } else {
+                m_hexData += hex;
+            }
         }
     }
-    finishRecord();
-}
+
+    void finishRecord() {
+        if (m_inRecord && !m_tooLarge && !m_entityHandle.empty()
+            && !m_hexData.empty()) {
+            std::vector<unsigned char> bytes;
+            bytes.reserve(m_hexData.size() / 2);
+            for (std::size_t i = 0; i + 1 < m_hexData.size(); i += 2)
+                bytes.push_back(static_cast<unsigned char>(
+                    (acdsHexNibble(m_hexData[i]) << 4)
+                    | acdsHexNibble(m_hexData[i + 1])));
+            m_iface.addAcdsData(m_entityHandle, bytes);
+        }
+        m_inRecord = false;
+        m_inAsmData = false;
+        m_tooLarge = false;
+        m_entityHandle.clear();
+        m_hexData.clear();
+    }
+
+private:
+    DRW_Interface& m_iface;
+    bool m_inRecord = false;
+    bool m_inAsmData = false;
+    bool m_tooLarge = false;
+    std::string m_entityHandle;
+    std::string m_hexData;
+};
 
 }  // namespace
 
@@ -8200,19 +8219,27 @@ bool dxfRW::processRawDxfSection(const std::string& sectionName) {
     section.m_name = sectionName;
     section.m_hasRawValues = !binFile;
     DxfRawHandleLexemeScope handleLexemes(*reader);
+    // ACDSDATA records go to the interface while the section is read: the
+    // ACIS data of 134000 regions took 495 MB in one drawing.
+    std::optional<AcdsRecordDispatcher> acdsRecords;
+    if (dxfKeywordEquals(sectionName, "ACDSDATA"))
+        acdsRecords.emplace(*iface);
+    // A section with more pairs than kMaxDxfApplicationGroupPairs is read to
+    // its end but not kept, instead of failing the read.
+    bool keepSection = true;
     int applicationDepth = 0;
     int code = 0;
     std::size_t pairCount = 0;
     while (reader->readRec(&code)) {
-        if (++pairCount > DRW::kMaxDxfApplicationGroupPairs)
-            return setError(DRW::BAD_CODE_PARSED);
         if (code == 0 && dxfKeywordEquals(reader->getString(), "ENDSEC")) {
             if (applicationDepth != 0)
                 return setError(DRW::BAD_CODE_PARSED);
-            section.m_version = reader->getSourceVersion();
-            if (dxfKeywordEquals(sectionName, "ACDSDATA"))
-                dispatchAcdsDataRecords(section, *iface);
-            iface->addRawDxfSection(section);
+            if (acdsRecords)
+                acdsRecords->finishRecord();
+            if (keepSection) {
+                section.m_version = reader->getSourceVersion();
+                iface->addRawDxfSection(section);
+            }
             return true;
         }
 
@@ -8222,6 +8249,15 @@ bool dxfRW::processRawDxfSection(const std::string& sectionName) {
             || !updateRawDxfApplicationDepth(group.groups.back(),
                                                applicationDepth))
             return setError(DRW::BAD_CODE_PARSED);
+        if (acdsRecords)
+            acdsRecords->add(group.groups.back());
+        if (keepSection && ++pairCount > DRW::kMaxDxfApplicationGroupPairs) {
+            DRW_DBG("dxfRW::processRawDxfSection: section too large to keep\n");
+            keepSection = false;
+            section = DRW_RawDxfSection();
+        }
+        if (!keepSection)
+            continue;
         try {
             section.m_groups.push_back(std::move(group.groups.back()));
             section.m_rawValues.push_back(std::move(group.rawValues.back()));
