@@ -1715,9 +1715,15 @@ bool readTableStyleCellStyle(DRW::Version version, dwgBuffer *buf,
         return readBitDoubleWithinBody(buf, version, bodySize, value)
             && std::isfinite(value);
     };
-    const auto readColor = [buf, strBuf, version, bodySize, stringSize](int& value) {
+    // Cell style colors are the true-color CMC form in AC1015 too, as in
+    // the content format and the legacy TABLESTYLE rows: AutoCAD 2016 writes
+    // CELLSTYLEMAP so into R2000 files.
+    const DRW::Version colorVersion =
+        version < DRW::AC1018 ? DRW::AC1018 : version;
+    const auto readColor = [buf, strBuf, colorVersion, bodySize,
+                            stringSize](int& value) {
         std::uint32_t parsed = 0;
-        if (!readCmColorWithinBounds(buf, strBuf ? strBuf : buf, version,
+        if (!readCmColorWithinBounds(buf, strBuf ? strBuf : buf, colorVersion,
                                      bodySize, stringSize, parsed))
             return false;
         value = static_cast<int>(parsed);
@@ -13587,6 +13593,13 @@ bool DRW_CellStyleMap::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint3
         cellStyles.push_back(std::move(style));
     }
 
+    // Check the data before R2000/R2004 continue into the inline handle
+    // stream, which lies past bodyEnd and is bounded by handleEndBit.
+    if (!bodyBuf->isGood() || !bodySBuf->isGood() || !hBuf->isGood()
+        || !objectBodyFitsSize(currentObjectDwgBit(bodyBuf), bodyEnd)
+        || !objectBodyFitsSize(currentObjectDwgBit(bodySBuf), stringEnd))
+        return fail();
+
     if (version <= DRW::AC1018) {
         if (!this->readDwgObjectCommonHandles(version, bodyBuf, &parsedParentHandle, &parsedReactors, &parsedXDictHandle))
             return fail();
@@ -13594,14 +13607,10 @@ bool DRW_CellStyleMap::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint3
             if (!readTableStyleCellStyleHandles(bodyBuf, style, handleEndBit))
                 return fail();
         }
+        if (!bodyBuf->isGood()
+            || currentObjectDwgBit(bodyBuf) > handleEndBit)
+            return fail();
     }
-
-    const std::uint64_t bodyBitOffset =
-        bodyBuf->getPosition() * 8u + bodyBuf->getBitPos();
-    if (!bodyBuf->isGood() || !bodySBuf->isGood() || !hBuf->isGood()
-        || !objectBodyFitsSize(bodyBitOffset, bodyEnd)
-        || !objectBodyFitsSize(currentObjectDwgBit(bodySBuf), stringEnd))
-        return fail();
 
     m_cellStyles = std::move(cellStyles);
     m_subrecordRanges = std::move(subrecordRanges);
