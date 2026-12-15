@@ -5020,8 +5020,8 @@ bool patchRawObjectType(const std::vector<std::uint8_t>& raw,
         return false;
     if (bitDelta != nullptr) {
         const std::uint64_t newTypeBits = typeWriter.bitCount();
-        if (newTypeBits > std::numeric_limits<std::int64_t>::max()
-            || oldTypeBits > std::numeric_limits<std::int64_t>::max())
+        if (newTypeBits > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+            || oldTypeBits > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
             return false;
         *bitDelta = static_cast<std::int64_t>(newTypeBits)
             - static_cast<std::int64_t>(oldTypeBits);
@@ -5102,8 +5102,8 @@ bool patchRawObjectHandle(const std::vector<std::uint8_t>& raw,
     if (bitDelta != nullptr) {
         const std::uint64_t oldHandleBits = handleEnd - handleStart;
         const std::uint64_t newHandleBits = handleWriter.bitCount();
-        if (newHandleBits > std::numeric_limits<std::int64_t>::max()
-            || oldHandleBits > std::numeric_limits<std::int64_t>::max())
+        if (newHandleBits > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())
+            || oldHandleBits > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
             return false;
         *bitDelta = static_cast<std::int64_t>(newHandleBits)
             - static_cast<std::int64_t>(oldHandleBits);

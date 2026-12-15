@@ -770,6 +770,7 @@ void dwgRW::captureReaderDiagnostics() {
     m_objectParseFailures = reader->m_objectParseFailures;
     m_danglingBlockRecords = reader->m_danglingBlockRecords.size();
     m_orphanedEntities = saturateToSize(reader->m_orphanedEntityRejections);
+    m_unclaimedObjects = saturateToSize(reader->m_unclaimedObjectFrames);
     m_classesCrcMismatch = reader->m_classesCrcMismatch;
     m_r2007CrcMismatch = reader->m_r2007CrcMismatch;
     m_r2004CrcMismatch = reader->m_r2004CrcMismatch;
@@ -793,6 +794,7 @@ void dwgRW::resetReadDiagnostics() {
     m_objectParseFailures = 0;
     m_danglingBlockRecords = 0;
     m_orphanedEntities = 0;
+    m_unclaimedObjects = 0;
     m_classesCrcMismatch = 0;
     m_r2007CrcMismatch = 0;
     m_r2004CrcMismatch = 0;
@@ -833,6 +835,11 @@ size_t dwgRW::getDanglingBlockRecords() const {
 size_t dwgRW::getOrphanedEntities() const {
     return reader ? saturateToSize(reader->m_orphanedEntityRejections)
                   : m_orphanedEntities;
+}
+
+size_t dwgRW::getUnclaimedObjects() const {
+    return reader ? saturateToSize(reader->m_unclaimedObjectFrames)
+                  : m_unclaimedObjects;
 }
 
 size_t dwgRW::getClassesCrcMismatch() const {

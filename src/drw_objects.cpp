@@ -1964,7 +1964,10 @@ CadValueReadResult readCadValue(
     if (!readLong(value.m_dataType))
         return CadValueReadResult::Error;
 
-    const bool emptyValue = detachedStrings && (value.m_formatFlags & 3);
+    // Only bit 0 of the R2007+ flags marks the payload absent; bit 1 is set
+    // on values that carry one (see readTableCadValue, libredwg
+    // TABLE_value_fields).
+    const bool emptyValue = detachedStrings && (value.m_formatFlags & 1);
     if (!emptyValue) {
         switch (value.m_dataType) {
         case 0:
@@ -1983,16 +1986,33 @@ CadValueReadResult readCadValue(
             break;
         }
         case 4: {
-            UTF8STRING text;
-            if (!readText(text))
+            if (!detachedStrings) {
+                UTF8STRING text;
+                if (!readText(text))
+                    return CadValueReadResult::Error;
+                value.m_value.addString(1, text);
+                break;
+            }
+            // R2007+: a BL byte count and UTF-16LE bytes in the data stream,
+            // not a string-stream text (libredwg TABLE_value_fields).
+            if (!readLong(parsed) || parsed < 0)
                 return CadValueReadResult::Error;
+            value.m_dataSize = static_cast<std::uint32_t>(parsed);
+            if (!readBytes(value.m_rawData, value.m_dataSize))
+                return CadValueReadResult::Error;
+            std::string text(value.m_rawData.begin(), value.m_rawData.end());
+            if (text.size() >= 2 && text[text.size() - 1] == '\0'
+                && text[text.size() - 2] == '\0')
+                text.resize(text.size() - 2);
+            if (buf->decoder)
+                text = buf->decoder->toUtf8(text);
             value.m_value.addString(1, text);
             break;
         }
         case 8:
         case 512: {
-            if (value.m_dataType == 512 && !detachedStrings)
-                return CadValueReadResult::Unsupported;
+            // kGeneral also occurs before R2007, in AutoCAD 2008 round-trip
+            // data, with the same BL count and bytes.
             if (!readLong(parsed) || parsed < 0
                 || static_cast<std::uint64_t>(parsed)
                        > std::numeric_limits<std::uint32_t>::max())
@@ -8157,7 +8177,11 @@ bool DRW_Dictionary::parseDwgImpl(DRW::Version version, dwgBuffer *buf,
         dwgHandle itemH;
         if (!readDwgObjectHandleWithinFrame(version, *buf, true, itemH))
             return false;
-        if (names[i].empty() || itemH.ref == 0)
+        // A slot of an erased entry keeps a null pointer (and often no
+        // name): it holds nothing and is dropped.
+        if (itemH.ref == 0)
+            continue;
+        if (names[i].empty())
             return false;
         entries.push_back({names[i], itemH.ref});
     }
@@ -8659,6 +8683,52 @@ bool DRW_XRecord::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t b
     }
 }
 
+// UTF-8 to UTF-16 code units, astral code points as surrogate pairs and
+// malformed UTF-8 as '?' (the encoding dwgBufferW::putUCSText writes).
+static std::vector<std::uint16_t> utf8ToUtf16Units(const UTF8STRING& s) {
+    std::vector<std::uint16_t> units;
+    for (size_t i = 0; i < s.size(); ) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        std::uint32_t cp = 0;
+        if (c < 0x80) {
+            cp = c; ++i;
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            cp = (c & 0x1F);
+            cp = (cp << 6) | (static_cast<unsigned char>(s[i+1]) & 0x3F);
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            cp = (c & 0x0F);
+            cp = (cp << 6) | (static_cast<unsigned char>(s[i+1]) & 0x3F);
+            cp = (cp << 6) | (static_cast<unsigned char>(s[i+2]) & 0x3F);
+            i += 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            cp = (c & 0x07);
+            cp = (cp << 6) | (static_cast<unsigned char>(s[i+1]) & 0x3F);
+            cp = (cp << 6) | (static_cast<unsigned char>(s[i+2]) & 0x3F);
+            cp = (cp << 6) | (static_cast<unsigned char>(s[i+3]) & 0x3F);
+            i += 4;
+        } else {
+            cp = '?'; ++i;  // malformed UTF-8 -> replacement char
+        }
+        // Emit UTF-16LE: a surrogate pair for astral code points (> 0xFFFF),
+        // matching dwgBufferW::putUCSText and AutoCAD/ODA. (Previously a
+        // 4-byte UTF-8 sequence fell into the else and emitted one bogus unit
+        // per byte -> mojibake.) NOTE: readXRecordText decodes via
+        // DRW_ConvUTF16::toUtf8, which does NOT recombine surrogate pairs, so
+        // an astral char is lossy on a libdxfrw->libdxfrw round-trip (re-read
+        // as two WTF-8 surrogates); the emitted count/payload stay consistent
+        // and match what conforming writers produce.
+        if (cp > 0xFFFF) {
+            cp -= 0x10000;
+            units.push_back(static_cast<std::uint16_t>(0xD800 + ((cp >> 10) & 0x3FF)));
+            units.push_back(static_cast<std::uint16_t>(0xDC00 + (cp & 0x3FF)));
+        } else {
+            units.push_back(static_cast<std::uint16_t>(cp & 0xFFFF));
+        }
+    }
+    return units;
+}
+
 // Mirror of readXRecordText.  Emits the on-disk form of a single string
 // XRECORD value (excluding the leading RS group code, which the caller
 // writes).  For R2007+ uses a UTF-16LE char-count + chars * 2 bytes; for
@@ -8672,46 +8742,7 @@ static bool writeXRecordText(DRW::Version version, dwgBufferW *buf,
         // UTF-16LE encoding for R2007+ — mirror dwgBufferW::putUCSText
         // logic, but with the char count emitted via RS (raw short) and
         // without a trailing 0-terminator.
-        std::vector<std::uint16_t> units;
-        for (size_t i = 0; i < s.size(); ) {
-            unsigned char c = static_cast<unsigned char>(s[i]);
-            std::uint32_t cp = 0;
-            if (c < 0x80) {
-                cp = c; ++i;
-            } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
-                cp = (c & 0x1F);
-                cp = (cp << 6) | (static_cast<unsigned char>(s[i+1]) & 0x3F);
-                i += 2;
-            } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
-                cp = (c & 0x0F);
-                cp = (cp << 6) | (static_cast<unsigned char>(s[i+1]) & 0x3F);
-                cp = (cp << 6) | (static_cast<unsigned char>(s[i+2]) & 0x3F);
-                i += 3;
-            } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
-                cp = (c & 0x07);
-                cp = (cp << 6) | (static_cast<unsigned char>(s[i+1]) & 0x3F);
-                cp = (cp << 6) | (static_cast<unsigned char>(s[i+2]) & 0x3F);
-                cp = (cp << 6) | (static_cast<unsigned char>(s[i+3]) & 0x3F);
-                i += 4;
-            } else {
-                cp = '?'; ++i;  // malformed UTF-8 -> replacement char
-            }
-            // Emit UTF-16LE: a surrogate pair for astral code points (> 0xFFFF),
-            // matching dwgBufferW::putUCSText and AutoCAD/ODA. (Previously a
-            // 4-byte UTF-8 sequence fell into the else and emitted one bogus unit
-            // per byte -> mojibake.) NOTE: readXRecordText decodes via
-            // DRW_ConvUTF16::toUtf8, which does NOT recombine surrogate pairs, so
-            // an astral char is lossy on a libdxfrw->libdxfrw round-trip (re-read
-            // as two WTF-8 surrogates); the emitted count/payload stay consistent
-            // and match what conforming writers produce.
-            if (cp > 0xFFFF) {
-                cp -= 0x10000;
-                units.push_back(static_cast<std::uint16_t>(0xD800 + ((cp >> 10) & 0x3FF)));
-                units.push_back(static_cast<std::uint16_t>(0xDC00 + (cp & 0x3FF)));
-            } else {
-                units.push_back(static_cast<std::uint16_t>(cp & 0xFFFF));
-            }
-        }
+        const std::vector<std::uint16_t> units = utf8ToUtf16Units(s);
         if (units.size() > std::numeric_limits<std::uint16_t>::max())
             return false;
         buf->putRawShort16(static_cast<std::uint16_t>(units.size()));
@@ -9331,19 +9362,46 @@ bool DRW_DataTable::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t
         Column col;
         if (!readLong(col.type) || !readText(col.text))
             return fail();
-        if (static_cast<std::uint64_t>(rowCount) > bodyRecordBudget / 2u)
+        // A cell holds only the value of its column's type: at least 2 data
+        // bits (a point 6, an object none, its handle is in the handle stream).
+        std::uint64_t cellRecords = 0;
+        switch (col.type) {
+        case 1: case 2: case 3: cellRecords = 1; break;
+        case 4: cellRecords = 3; break;
+        case 6: cellRecords = 0; break;
+        default:
+            DRW_DBG("DATATABLE unknown column type; keeping shell\n");
             return finishSoft();
-        bodyRecordBudget -= static_cast<std::uint64_t>(rowCount) * 2u;
+        }
+        if (cellRecords != 0) {
+            if (static_cast<std::uint64_t>(rowCount)
+                    > bodyRecordBudget / cellRecords)
+                return finishSoft();
+            bodyRecordBudget -= static_cast<std::uint64_t>(rowCount) * cellRecords;
+        }
         if (!DRW::reserve(col.rows, rowCount))
             return fail();
-        for (std::int32_t r = 0;
-             r < rowCount && buf->isGood() && bodyHasBits(4); ++r) {
+        for (std::int32_t r = 0; r < rowCount && buf->isGood(); ++r) {
             Row row;
-            if (!readLong(row.dataLong)
-                || !readBitDoubleWithinBody(buf, version, bodyEnd,
-                                             row.dataDouble)
-                || !std::isfinite(row.dataDouble)
-                || !readText(row.dataString))
+            bool good = true;
+            switch (col.type) {
+            case 1: good = readLong(row.dataLong); break;
+            case 2:
+                good = readBitDoubleWithinBody(buf, version, bodyEnd,
+                                               row.dataDouble)
+                    && std::isfinite(row.dataDouble);
+                break;
+            case 3: good = readText(row.dataString); break;
+            case 4:
+                good = read3BitDoubleWithinBody(buf, version, bodyEnd,
+                                                row.dataPoint)
+                    && std::isfinite(row.dataPoint.x)
+                    && std::isfinite(row.dataPoint.y)
+                    && std::isfinite(row.dataPoint.z);
+                break;
+            default: break;
+            }
+            if (!good)
                 return fail();
             col.rows.push_back(std::move(row));
         }
@@ -9372,6 +9430,19 @@ bool DRW_DataTable::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t
     if (!handleBuf->isGood()
         || !this->readDwgObjectCommonHandles(version, handleBuf, &parsedParentHandle, &parsedReactors, &parsedXDictHandle))
         return fail();
+    // The objects of type-6 columns follow the common handles, column by
+    // column.
+    for (Column& col : columns) {
+        if (col.type != 6)
+            continue;
+        for (Row& row : col.rows) {
+            dwgHandle cellHandle;
+            if (!readDwgObjectHandleWithinFrame(version, *handleBuf, true,
+                                                cellHandle))
+                return fail();
+            row.dataHandle = cellHandle.ref;
+        }
+    }
     parentHandle = parsedParentHandle;
     reactorHandles = std::move(parsedReactors);
     xDictHandle = parsedXDictHandle;
@@ -9642,14 +9713,22 @@ bool DRW_SortEntsTable::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint
     std::vector<std::uint32_t> parsedEntityHandles;
     if (!DRW::reserve(parsedEntityHandles, static_cast<int>(numEntries)))
         return fail();
+    // AutoCAD keeps an entry for an erased entity with a null pointer; the
+    // pair means nothing and is dropped together with its sort handle.
+    std::vector<std::uint32_t> keptSortHandles;
+    if (!DRW::reserve(keptSortHandles, static_cast<int>(numEntries)))
+        return fail();
     for (std::uint32_t i = 0; i < numEntries; ++i) {
         dwgHandle entH;
         if (!readDwgObjectHandleWithinFrame(version, *handleBuf, true, entH)
-            || entH.code != DRW::DwgSoftPointer
-            || entH.ref == DRW::NoHandle)
+            || entH.code != DRW::DwgSoftPointer)
             return fail();
+        if (entH.ref == DRW::NoHandle)
+            continue;
         parsedEntityHandles.push_back(entH.ref);
+        keptSortHandles.push_back(parsedSortHandles[i]);
     }
+    parsedSortHandles = std::move(keptSortHandles);
     if (!buf->isGood() || !handleBuf->isGood())
         return fail();
 
@@ -10504,6 +10583,15 @@ bool DRW_RenderSettings::parseDwg(DRW::Version version, dwgBuffer *buf,
         shorts.push_back(value);
         return true;
     };
+    const auto appendShortFromLong = [&]() {
+        std::int32_t value = 0;
+        if (!readLong(value)
+            || value < std::numeric_limits<std::int16_t>::min()
+            || value > std::numeric_limits<std::int16_t>::max())
+            return false;
+        shorts.push_back(value);
+        return true;
+    };
     const auto appendBool = [&]() {
         bool value = false;
         if (!readBool(value))
@@ -10564,7 +10652,9 @@ bool DRW_RenderSettings::parseDwg(DRW::Version version, dwgBuffer *buf,
                 return false;
         if (!appendText() || !appendText() || !appendLong())
             return false;
-        if (kind != RapidRT && version >= DRW::AC1027) {
+        // libredwg: only plain RENDERSETTINGS has is_predefined (R2013+);
+        // MENTALRAYRENDERSETTINGS continues with its own fields.
+        if (kind == Settings && version >= DRW::AC1027) {
             if (!readBool(hasPredefined))
                 return false;
             hasPredefinedPresent = true;
@@ -10626,15 +10716,17 @@ bool DRW_RenderSettings::parseDwg(DRW::Version version, dwgBuffer *buf,
             bools.push_back(hasPredefined);
         }
     } else if (kind == MentalRay) {
+        // The mode fields (DXF 70) are BL, not BS (libredwg); a BL in its
+        // 32-bit form puts a BS reader out of step.
         for (int i = 0; i < 3; ++i)
             if (!appendLong())
                 return fail();
-        if (!appendShort() || !appendDouble() || !appendDouble())
+        if (!appendShortFromLong() || !appendDouble() || !appendDouble())
             return fail();
         for (int i = 0; i < 4; ++i)
             if (!appendDouble())
                 return fail();
-        if (!appendShort() || !appendBool() || !appendBool())
+        if (!appendShortFromLong() || !appendBool() || !appendBool())
             return fail();
         for (int i = 0; i < 3; ++i)
             if (!appendLong())
@@ -10653,9 +10745,9 @@ bool DRW_RenderSettings::parseDwg(DRW::Version version, dwgBuffer *buf,
         for (int i = 0; i < 3; ++i)
             if (!appendDouble())
                 return fail();
-        if (!appendShort() || !appendShort() || !appendDouble()
-            || !appendShort() || !appendShort() || !appendBool()
-            || !appendText() || !appendLong() || !appendShort()
+        if (!appendShortFromLong() || !appendShortFromLong() || !appendDouble()
+            || !appendShortFromLong() || !appendShortFromLong() || !appendBool()
+            || !appendText() || !appendLong() || !appendShortFromLong()
             || !appendLong() || !appendBool() || !appendDouble())
             return fail();
     }
@@ -10829,7 +10921,7 @@ bool DRW_RenderSettings::encodeDwg(DRW::Version version, dwgBufferW *buf,
                                     stringAt(1, m_environmentImageFilename));
         stringBuf->putVariableText(version, stringAt(2, m_description));
         buf->putBitLong(longAt(1, m_displayIndex));
-        if (m_kind != RapidRT && version >= DRW::AC1027)
+        if (m_kind == Settings && version >= DRW::AC1027)
             buf->putBit(m_hasPredefined ? 1 : 0);
         return true;
     };
@@ -10889,11 +10981,11 @@ bool DRW_RenderSettings::encodeDwg(DRW::Version version, dwgBufferW *buf,
         buf->putBitLong(longAt(2, 0));
         buf->putBitLong(longAt(3, 0));
         buf->putBitLong(longAt(4, 0));
-        buf->putBitShort(static_cast<std::uint16_t>(shortAt(0)));
+        buf->putBitLong(shortAt(0));
         for (std::size_t i = 0; i < 6; ++i)
             buf->putBitDouble(doubleAt(i));
-        buf->putBitShort(static_cast<std::uint16_t>(shortAt(1)));
-        const std::size_t baseBool = version >= DRW::AC1027 ? 5 : 4;
+        buf->putBitLong(shortAt(1));
+        const std::size_t baseBool = 4; // no is_predefined before them
         const auto derivedBool = [&](std::size_t index, bool fallback = false) {
             return boolAt(baseBool + index, fallback);
         };
@@ -10914,15 +11006,15 @@ bool DRW_RenderSettings::encodeDwg(DRW::Version version, dwgBufferW *buf,
             buf->putBit(derivedBool(5 + i) ? 1 : 0);
         for (std::size_t i = 0; i < 3; ++i)
             buf->putBitDouble(doubleAt(7 + i));
-        buf->putBitShort(static_cast<std::uint16_t>(shortAt(2)));
-        buf->putBitShort(static_cast<std::uint16_t>(shortAt(3)));
+        buf->putBitLong(shortAt(2));
+        buf->putBitLong(shortAt(3));
         buf->putBitDouble(doubleAt(10));
-        buf->putBitShort(static_cast<std::uint16_t>(shortAt(4)));
-        buf->putBitShort(static_cast<std::uint16_t>(shortAt(5)));
+        buf->putBitLong(shortAt(4));
+        buf->putBitLong(shortAt(5));
         buf->putBit(derivedBool(8) ? 1 : 0);
         stringBuf->putVariableText(version, stringAt(3, UTF8STRING()));
         buf->putBitLong(longAt(14, 0));
-        buf->putBitShort(static_cast<std::uint16_t>(shortAt(6)));
+        buf->putBitLong(shortAt(6));
         buf->putBitLong(longAt(15, 0));
         buf->putBit(derivedBool(9) ? 1 : 0);
         buf->putBitDouble(doubleAt(11));
@@ -15797,7 +15889,7 @@ bool isWritableCadValue(DRW::Version version, const DRW_CadValue& value) {
         return false;
 
     const bool emptyR2007Value = version > DRW::AC1018
-        && (value.m_formatFlags & 3);
+        && (value.m_formatFlags & 1);
     if (emptyR2007Value)
         return true;
 
@@ -15814,8 +15906,7 @@ bool isWritableCadValue(DRW::Version version, const DRW_CadValue& value) {
         return value.m_rawData.size()
             <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
     case 512:
-        return version > DRW::AC1018
-            && value.m_rawData.size()
+        return value.m_rawData.size()
                 <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
     case 16:
     case 32:
@@ -15842,7 +15933,7 @@ bool writeCadValue(DRW::Version version, dwgBufferW *buf, dwgBufferW *strBuf,
     if (version > DRW::AC1018)
         buf->putBitLong(value.m_formatFlags);
     buf->putBitLong(value.m_dataType);
-    const bool emptyR2007Value = version > DRW::AC1018 && (value.m_formatFlags & 3);
+    const bool emptyR2007Value = version > DRW::AC1018 && (value.m_formatFlags & 1);
     if (!emptyR2007Value) {
         switch (value.m_dataType) {
         case 0:
@@ -15852,15 +15943,30 @@ bool writeCadValue(DRW::Version version, dwgBufferW *buf, dwgBufferW *strBuf,
         case 2:
             buf->putBitDouble(value.m_value.d_val());
             break;
-        case 4:
+        case 4: {
             if (value.m_value.type() != DRW_Variant::STRING)
                 return false;
-            textBuf->putVariableText(version, value.m_value.c_str());
+            if (version <= DRW::AC1018) {
+                textBuf->putVariableText(version, value.m_value.c_str());
+                break;
+            }
+            // R2007+: a BL byte count and UTF-16LE bytes, null-terminated,
+            // in the data stream (see readCadValue).
+            std::vector<std::uint16_t> units =
+                utf8ToUtf16Units(value.m_value.c_str());
+            units.push_back(0);
+            if (units.size() > static_cast<std::size_t>(
+                    std::numeric_limits<std::int32_t>::max() / 2))
+                return false;
+            buf->putBitLong(static_cast<std::int32_t>(units.size() * 2));
+            for (std::uint16_t u : units) {
+                buf->putRawChar8(static_cast<std::uint8_t>(u & 0xFF));
+                buf->putRawChar8(static_cast<std::uint8_t>((u >> 8) & 0xFF));
+            }
             break;
+        }
         case 8:
         case 512:
-            if (value.m_dataType == 512 && version <= DRW::AC1018)
-                return false;
             buf->putBitLong(static_cast<std::int32_t>(value.m_rawData.size()));
             for (std::uint8_t b : value.m_rawData)
                 buf->putRawChar8(b);
@@ -15933,7 +16039,7 @@ DRW_Field::DwgReferencePolicy DRW_Field::dwgReferencePolicy(
   case DwgReferenceKind::CadValueObjectId:
     return {DRW::DwgSoftPointer,
             value != nullptr && value->m_dataType == 64 &&
-                (version <= DRW::AC1018 || (value->m_formatFlags & 3) == 0),
+                (version <= DRW::AC1018 || (value->m_formatFlags & 1) == 0),
             false};
   case DwgReferenceKind::FieldListMember:
     return {DRW::DwgSoftPointer, true, true};
@@ -16978,11 +17084,13 @@ bool DRW_Group::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
         return fail();
     dwgBuffer entityHandleBuffer = hBuf->forkIndependent();
     for (std::int32_t i = 0; i < handleCount; ++i) {
+        // Members may be stored as offsets from the group's own handle
+        // (codes 6/8/A/C); a null pointer is an erased member and dropped.
         dwgHandle entityH;
-        if (!readDwgObjectHandleWithinFrame(version, entityHandleBuffer, false, entityH))
+        if (!readDwgObjectHandleWithinFrame(version, entityHandleBuffer, true, entityH))
             return fail();
         if (entityH.ref == DRW::NoHandle)
-            return fail();
+            continue;
         entityHandles.push_back(entityH.ref);
     }
     if (!buf->isGood() || !entityHandleBuffer.isGood())
@@ -17437,39 +17545,44 @@ bool DRW_DataLink::parseDwg(DRW::Version version, dwgBuffer *buf,
         || !readLong(value93) || !readText(updateStatus))
         return fail();
 
+    // libredwg DATALINK: BL 94 dependency count, BL 90 CUSTOMDATA count, per
+    // entry a key and a value (as in FIELD and TABLECONTENT); the dependency
+    // handles and the hard owner are in the handle stream.
     std::int32_t customDataCount = 0;
     if (!readLong(customDataCount)
         || customDataCount < 0 || customDataCount > kMaxCustomDataCount)
         return fail();
-
-    const std::uint32_t minimumCustomDataBits = bodyStringBuf == bodyBuf
-        ? 10u : 8u;
-    if (!countFitsObjectBody(bodyBuf, version, bodyEnd, customDataCount,
-                             minimumCustomDataBits)
-        || (bodyStringBuf != bodyBuf
-            && !countFitsObjectBody(bodyStringBuf, version, stringEnd,
-                                    customDataCount, 2u)))
-        return fail();
-
-    std::vector<DRW_DataLinkCustomData> customData;
-    if (!DRW::reserve(customData, customDataCount))
-        return fail();
-    for (std::int32_t i = 0; i < customDataCount; ++i) {
-        dwgHandle targetHandle;
-        if (!readHandleWithinBody(bodyBuf, version, bodyEnd, handle, false,
-                                  targetHandle))
+    std::int32_t dataMapCount = 0;
+    // Some R2007+ DATALINKs end at the start of the string stream: no map.
+    if (version <= DRW::AC1018
+        || dictionaryBitRangeAvailable(bodyBuf, version, bodyEnd, 2)) {
+        if (!readLong(dataMapCount) || dataMapCount < 0
+            || dataMapCount > kMaxCustomDataCount)
             return fail();
-        DRW_DataLinkCustomData custom;
-        custom.m_targetHandle = targetHandle.ref;
-        if (!readText(custom.m_text))
-            return fail();
-        customData.push_back(std::move(custom));
     }
-
-    dwgHandle hardOwner;
-    if (!readHandleWithinBody(bodyBuf, version, bodyEnd, handle, false,
-                              hardOwner))
+    std::vector<std::pair<UTF8STRING, DRW_Variant>> dataMap;
+    std::vector<bool> dataMapHasHandle;
+    if (!countFitsObjectBody(bodyBuf, version, bodyEnd, dataMapCount, 4u)
+        || !DRW::reserve(dataMap, dataMapCount))
         return fail();
+    for (std::int32_t i = 0; i < dataMapCount; ++i) {
+        UTF8STRING key;
+        DRW_CadValue value;
+        bool hasHandle = false;
+        if (!readText(key))
+            return fail();
+        const CadValueReadResult result = readCadValue(
+            version, bodyBuf, bodyStringBuf, bodyEnd, stringEnd, value,
+            hasHandle);
+        if (result == CadValueReadResult::Unsupported) {
+            // The rest of the map cannot be read; the object stays valid.
+            break;
+        }
+        if (result != CadValueReadResult::Ok)
+            return fail();
+        dataMap.emplace_back(std::move(key), value.m_value);
+        dataMapHasHandle.push_back(hasHandle);
+    }
 
     if (!bodyBuf->isGood() || !bodyStringBuf->isGood()
         || !objectBodyFitsSize(currentObjectDwgBit(bodyBuf), bodyEnd)
@@ -17488,6 +17601,30 @@ bool DRW_DataLink::parseDwg(DRW::Version version, dwgBuffer *buf,
     std::uint32_t parsedXDictHandle = 0;
     if (!handleBuf->isGood()
         || !this->readDwgObjectCommonHandles(version, handleBuf, &parsedParentHandle, &parsedReactors, &parsedXDictHandle))
+        return fail();
+    for (std::size_t i = 0; i < dataMap.size(); ++i) {
+        if (!dataMapHasHandle[i])
+            continue;
+        dwgHandle valueHandle;
+        if (!readDwgObjectHandleWithinFrame(version, *handleBuf, true,
+                                            valueHandle))
+            return fail();
+        dataMap[i].second.addInt(330, static_cast<int>(valueHandle.ref));
+    }
+    std::vector<DRW_DataLinkCustomData> customData;
+    if (!DRW::reserve(customData, customDataCount))
+        return fail();
+    for (std::int32_t i = 0; i < customDataCount; ++i) {
+        dwgHandle dependency;
+        if (!readDwgObjectHandleWithinFrame(version, *handleBuf, true,
+                                            dependency))
+            return fail();
+        DRW_DataLinkCustomData custom;
+        custom.m_targetHandle = dependency.ref;
+        customData.push_back(std::move(custom));
+    }
+    dwgHandle hardOwner;
+    if (!readDwgObjectHandleWithinFrame(version, *handleBuf, true, hardOwner))
         return fail();
 
     if (!buf->isGood() || !stringBuf->isGood() || !handleBuf->isGood()
@@ -17513,6 +17650,7 @@ bool DRW_DataLink::parseDwg(DRW::Version version, dwgBuffer *buf,
     m_updateStatus = updateStatus;
     m_customDataCount = customDataCount;
     m_customData = std::move(customData);
+    m_dataMap = std::move(dataMap);
     m_hardOwnerHandle = hardOwner.ref;
     parentHandle = parsedParentHandle;
     reactorHandles = std::move(parsedReactors);
@@ -18565,14 +18703,9 @@ bool DRW_GeoData::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t b
     if (!readLong(parsedVersion) || parsedVersion < 1 || parsedVersion > 3)
         return fail();
 
+    // The host block handle is in the handle stream in every version
+    // (libredwg FIELD_HANDLE), read below.
     std::uint32_t parsedHostBlockHandle = 0;
-    if (version <= DRW::AC1018) {
-        dwgHandle hostBlockHandle;
-        if (!readHandleWithinBody(bodyBuf, version, bodyEnd, handle, false,
-                                  hostBlockHandle))
-            return fail();
-        parsedHostBlockHandle = hostBlockHandle.ref;
-    }
 
     std::int32_t parsedCoordinatesType = 0;
     if (!readShort(parsedCoordinatesType))
@@ -18694,20 +18827,17 @@ bool DRW_GeoData::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t b
     if (sBuf != buf)
         *sBuf = *bodyStringBuf;
 
-    // FIELD_HANDLE(host_block) is deferred after the data body for R2007+;
-    // the common handle stream follows it.  For AC1015/AC1018 hBuf is the
-    // inline cursor, already positioned after the body above.
+    // FIELD_HANDLE(host_block) starts the handle stream (at objSize), the
+    // common handles follow it.
     dwgBuffer hBuff = *buf;
-    dwgBuffer *hBuf = (version > DRW::AC1018) ? &hBuff : buf;
+    dwgBuffer *hBuf = &hBuff;
     std::uint64_t handleEndBit = 0;
     if (!getDwgHandleEndBit(version, *hBuf, handleEndBit))
         return fail();
-    if (version > DRW::AC1018)
-        seekObjectHandleStream(version, hBuf, objSize);
+    seekObjectHandleStream(version, hBuf, objSize);
     if (!hBuf->isGood())
         return fail();
-    if (version > DRW::AC1018)
-        parsedHostBlockHandle = readObjectHandleRef(hBuf, handleEndBit);
+    parsedHostBlockHandle = readObjectHandleRef(hBuf, handleEndBit);
 
     std::uint32_t parsedParentHandle = 0;
     std::vector<std::uint32_t> parsedReactors;
@@ -18760,7 +18890,9 @@ bool DRW_TableGeometry::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint
         reset();
         return false;
     };
-    if (buf == nullptr || version < DRW::AC1021)
+    // R2000/R2004 files keep TABLEGEOMETRY as round-trip data of AutoCAD 2008+
+    // tables, with the R2007 body (strings inline, handles at objSize).
+    if (buf == nullptr || version < DRW::AC1015)
         return fail();
     try {
     reset();
@@ -18923,28 +19055,29 @@ bool DRW_DimensionAssociation::parseDwg(DRW::Version version, dwgBuffer *buf, st
     if (!ret)
         return fail();
 
-    if (version <= DRW::AC1018) {
-        return fail();
-    }
-
+    // The body is the same in every version. R2000/R2004 keep the strings
+    // in the data stream; R2007+ have a separate string stream. The handle
+    // stream starts at objSize in both.
     dwgBuffer bodyBuff = *buf;
     dwgBuffer *bodyBuf = &bodyBuff;
     dwgBuffer bodyStringBuff = sBuff;
-    dwgBuffer *bodySBuf = &bodyStringBuff;
+    dwgBuffer *bodySBuf = version > DRW::AC1018 ? &bodyStringBuff : bodyBuf;
     std::uint32_t bodyEnd = objSize;
     std::uint32_t stringEnd = objSize;
-    std::uint64_t stringStartBit = 0;
-    std::uint64_t stringEndBit = 0;
-    if (!bodyStringBuff.getR2007StringStreamBounds(
-            objSize, stringStartBit, stringEndBit)
-        || stringStartBit > objSize || stringEndBit > objSize
-        || stringEndBit < stringStartBit
-        || stringStartBit > std::numeric_limits<std::uint32_t>::max()
-        || stringEndBit > std::numeric_limits<std::uint32_t>::max()
-        || currentObjectDwgBit(&bodyStringBuff) != stringStartBit)
-        return fail();
-    bodyEnd = static_cast<std::uint32_t>(stringStartBit);
-    stringEnd = static_cast<std::uint32_t>(stringEndBit);
+    if (version > DRW::AC1018) {
+        std::uint64_t stringStartBit = 0;
+        std::uint64_t stringEndBit = 0;
+        if (!bodyStringBuff.getR2007StringStreamBounds(
+                objSize, stringStartBit, stringEndBit)
+            || stringStartBit > objSize || stringEndBit > objSize
+            || stringEndBit < stringStartBit
+            || stringStartBit > std::numeric_limits<std::uint32_t>::max()
+            || stringEndBit > std::numeric_limits<std::uint32_t>::max()
+            || currentObjectDwgBit(&bodyStringBuff) != stringStartBit)
+            return fail();
+        bodyEnd = static_cast<std::uint32_t>(stringStartBit);
+        stringEnd = static_cast<std::uint32_t>(stringEndBit);
+    }
     dwgBuffer hBuff = *buf;
     std::uint64_t handleEndBit = 0;
     if (!objectHandleStreamEndBit(*buf, version, objSize, bs, handleEndBit))
@@ -18973,7 +19106,7 @@ bool DRW_DimensionAssociation::parseDwg(DRW::Version version, dwgBuffer *buf, st
     std::int32_t associativityValue = 0;
     if (!readBitLongWithinBody(bodyBuf, version, bodyEnd, associativityValue)
         || associativityValue < 0
-        || (static_cast<std::uint32_t>(associativityValue) & ~0x0Fu) != 0)
+        || (static_cast<std::uint32_t>(associativityValue) & ~0x3Fu) != 0)
         return fail();
     const std::uint32_t associativityFlags =
         static_cast<std::uint32_t>(associativityValue);
@@ -18985,15 +19118,20 @@ bool DRW_DimensionAssociation::parseDwg(DRW::Version version, dwgBuffer *buf, st
         return fail();
 
     bool hasUnrepresentableDetail = false;
-    auto readOsnapRef = [&](DRW_DimensionAssociationOsnapRef& ref) {
+    // One reference (libredwg Dwg_DIMASSOC_Ref, an AcDbOsnapPointRef).
+    auto readOsnapRef = [&](DRW_DimensionAssociationOsnapRef& ref,
+                            bool& hasLastPointRef) {
         if (!readText(ref.m_className)
             || !readRawCharWithinBody(bodyBuf, version, bodyEnd,
                                       ref.m_objectOsnapType)
             || ref.m_objectOsnapType > 13)
             return false;
+        const auto readCount = [&](std::int32_t& count) {
+            return readBitShortWithinBody(bodyBuf, version, bodyEnd, count)
+                && isValidAssocCount(count);
+        };
         std::int32_t xrefCount = 0;
-        if (!readBitLongWithinBody(bodyBuf, version, bodyEnd, xrefCount)
-            || !isValidAssocCount(xrefCount))
+        if (!readCount(xrefCount))
             return false;
         if (xrefCount > 1 || ref.m_objectOsnapType != 0)
             hasUnrepresentableDetail = true;
@@ -19005,17 +19143,18 @@ bool DRW_DimensionAssociation::parseDwg(DRW::Version version, dwgBuffer *buf, st
             if (i == 0)
                 ref.m_objectHandle = objectHandle;
         }
-        if (ref.m_objectOsnapType != 0) {
+        // The main subent follows whenever there are xrefs, osnap type 0
+        // included (corpus R2013 DIMASSOCs); a reference without xrefs (an
+        // _End last-point reference) has none.
+        if (xrefCount > 0) {
             std::int32_t mainSubentType = 0;
             std::int32_t mainGsmarker = 0;
             std::int32_t xrefPathCount = 0;
-            if (!readBitLongWithinBody(bodyBuf, version, bodyEnd,
-                                       mainSubentType)
+            if (!readBitShortWithinBody(bodyBuf, version, bodyEnd,
+                                        mainSubentType)
                 || !readBitLongWithinBody(bodyBuf, version, bodyEnd,
                                           mainGsmarker)
-                || !readBitLongWithinBody(bodyBuf, version, bodyEnd,
-                                          xrefPathCount)
-                || !isValidAssocCount(xrefPathCount))
+                || !readCount(xrefPathCount))
                 return false;
             DRW_UNUSED(mainSubentType);
             DRW_UNUSED(mainGsmarker);
@@ -19057,13 +19196,11 @@ bool DRW_DimensionAssociation::parseDwg(DRW::Version version, dwgBuffer *buf, st
             std::int32_t intersectionSubentType = 0;
             std::int32_t intersectionGsmarker = 0;
             std::int32_t intersectionPathCount = 0;
-            if (!readBitLongWithinBody(bodyBuf, version, bodyEnd,
-                                       intersectionSubentType)
+            if (!readBitShortWithinBody(bodyBuf, version, bodyEnd,
+                                        intersectionSubentType)
                 || !readBitLongWithinBody(bodyBuf, version, bodyEnd,
                                           intersectionGsmarker)
-                || !readBitLongWithinBody(bodyBuf, version, bodyEnd,
-                                          intersectionPathCount)
-                || !isValidAssocCount(intersectionPathCount))
+                || !readCount(intersectionPathCount))
                 return false;
             DRW_UNUSED(intersectionSubentType);
             DRW_UNUSED(intersectionGsmarker);
@@ -19073,7 +19210,6 @@ bool DRW_DimensionAssociation::parseDwg(DRW::Version version, dwgBuffer *buf, st
                     return false;
             }
         }
-        bool hasLastPointRef = false;
         if (!readBitWithinBody(bodyBuf, version, bodyEnd, hasLastPointRef))
             return false;
         if (hasLastPointRef)
@@ -19081,16 +19217,30 @@ bool DRW_DimensionAssociation::parseDwg(DRW::Version version, dwgBuffer *buf, st
         return bodyBuf->isGood() && bodySBuf->isGood();
     };
 
+    // Up to 6 references: one per set associativity bit, in order, and
+    // after each reference with a last-point reference its companion,
+    // which takes no bit (libredwg DIMASSOC).
+    std::uint32_t bitCount = 0;
+    for (std::uint32_t mask = associativityFlags & 0x3Fu; mask != 0;
+         mask &= mask - 1)
+        ++bitCount;
     std::vector<DRW_DimensionAssociationOsnapRef> osnapRefs;
-    osnapRefs.reserve(4);
-    for (std::uint32_t flag = 1; flag <= 8; flag <<= 1) {
-        if ((associativityFlags & flag) != 0) {
-            DRW_DimensionAssociationOsnapRef ref;
-            if (!readOsnapRef(ref)) {
-                return fail();
-            }
-            osnapRefs.push_back(std::move(ref));
+    osnapRefs.reserve(6);
+    std::uint32_t consumedBits = 0;
+    bool previousHasLastPoint = false;
+    for (int slot = 0; slot < 6; ++slot) {
+        const bool companion = slot > 0 && previousHasLastPoint;
+        if (!companion) {
+            if (consumedBits >= bitCount)
+                break;
+            ++consumedBits;
         }
+        DRW_DimensionAssociationOsnapRef ref;
+        bool hasLastPoint = false;
+        if (!readOsnapRef(ref, hasLastPoint))
+            return fail();
+        osnapRefs.push_back(std::move(ref));
+        previousHasLastPoint = hasLastPoint;
     }
 
     const std::uint64_t bodyBitOffset =
@@ -20676,7 +20826,6 @@ bool DRW_AssociativeObject::parseDwg(DRW::Version version, dwgBuffer *buf, std::
             && static_cast<std::uint64_t>(compoundParamCount)
                    <= minimumHandleCountBudgetWithin(&handleProbe, handleEndBit);
         (void)compoundBs1;
-        bool hasChildParam = false;
         bool bodyParsed = prefixParsed;
         if (bodyParsed) {
             for (std::int32_t i = 0; i < compoundParamCount; ++i) {
@@ -20687,10 +20836,9 @@ bool DRW_AssociativeObject::parseDwg(DRW::Version version, dwgBuffer *buf, std::
                 }
             }
         }
-        if (bodyParsed)
-            bodyParsed = readBitWithinBody(&bodyProbe, version, boundedBodyEnd,
-                                           hasChildParam);
-        if (bodyParsed && hasChildParam) {
+        // The child parameter block always follows for this subclass; no
+        // flag bit precedes it (libredwg AcDbAssocCompoundActionParamChild).
+        if (bodyParsed) {
             bodyParsed = readBitShortWithinBody(&bodyProbe, version,
                                                 boundedBodyEnd,
                                                 childStatus)
@@ -22218,9 +22366,13 @@ bool DRW_DynamicBlockObject::parseDwg(DRW::Version version, dwgBuffer *buf, std:
                 * static_cast<std::uint64_t>(m_lookupColumnCount);
             if (entryCount > static_cast<std::uint64_t>(kMaxAssocItems))
                 return fail();
-            if (!countFitsObjectBody(
+            // Each entry is a T: at least the 2 bits of an empty one in the
+            // data stream before R2007, none there from R2007 on (string
+            // stream).
+            if (version <= DRW::AC1018
+                && !countFitsObjectBody(
                     buf, version, dynamicBodyEnd,
-                    static_cast<std::int32_t>(entryCount), 8u))
+                    static_cast<std::int32_t>(entryCount), 2u))
                 return fail();
             if (!DRW::reserve(m_lookupExpressions,
                               static_cast<int>(entryCount))
@@ -22366,11 +22518,11 @@ bool DRW_DynamicBlockObject::parseDwg(DRW::Version version, dwgBuffer *buf, std:
                 || !isValidAssocCount(m_handleReferenceCount)
                 || !countFitsObjectBody(
                        buf, version, dynamicBodyEnd,
-                       m_handleReferenceCount,
-                       version <= DRW::AC1018 ? 10u : 2u))
+                       m_handleReferenceCount, 2u))
                 return fail();
-            if (version > DRW::AC1018
-                && !handleEntriesFit(
+            // The handles are in the handle stream in every version
+            // (libredwg SUB_FIELD_HANDLE), read with the dependencies.
+            if (!handleEntriesFit(
                        static_cast<std::uint64_t>(m_dependencyCount)
                        + static_cast<std::uint64_t>(m_handleReferenceCount)))
                 return fail();
@@ -22384,10 +22536,6 @@ bool DRW_DynamicBlockObject::parseDwg(DRW::Version version, dwgBuffer *buf, std:
             for (std::int32_t i = 0;
                  i < m_handleReferenceCount && buf->isGood(); ++i) {
                 std::uint32_t ref = 0;
-                if (version <= DRW::AC1018)
-                    if (!readObjectHandleRefTransactional(buf, ref,
-                                                          dynamicBodyEnd))
-                        return fail();                            // inline legacy
                 std::int32_t indexCount = 0;
                 if (!readBitShortWithinBody(buf, version, dynamicBodyEnd,
                                             indexCount)
@@ -22496,7 +22644,7 @@ bool DRW_DynamicBlockObject::parseDwg(DRW::Version version, dwgBuffer *buf, std:
         }
         std::vector<std::uint32_t> handleReferenceHandles =
             m_handleReferenceHandles;
-        if (m_kind == Kind::StretchAction && version > DRW::AC1018) {
+        if (m_kind == Kind::StretchAction) {
             for (std::size_t i = 0; i < handleReferenceHandles.size(); ++i) {
                 if (!readDynamicHandleTransactional(
                         &actionHandleProbe, handleReferenceHandles[i]))
@@ -22833,9 +22981,11 @@ bool DRW_DynamicBlockObject::parseDwg(DRW::Version version, dwgBuffer *buf, std:
                 || !readDynamicText(m_flipFlippedStateName)
                 || !read3BitDoubleWithinBody(buf, version, dynamicBodyEnd,
                                              m_flipCaptionLocation)
-                || !readDynamicText(m_flipTooltip)
+                // BL 96 before T 309 (libredwg); the order shows only
+                // before R2007, where the text is in the data stream.
                 || !readBitLongWithinBody(buf, version, dynamicBodyEnd,
-                                          m_flipValue96))
+                                          m_flipValue96)
+                || !readDynamicText(m_flipTooltip))
                 return fail();
         } else if (m_kind == Kind::RotationParameter) {
             if (!read3BitDoubleWithinBody(buf, version, dynamicBodyEnd,

@@ -659,6 +659,14 @@ protected:
                                    std::uint32_t recordHandle) noexcept;
   void recordOrphanedEntity(const objHandle &object, std::uint32_t ownerHandle,
                             DwgIntegrityAddressSpace offsetSpace) noexcept;
+  // A pre-2004 VERTEX or SEQEND that no POLYLINE or INSERT claimed, whose
+  // owner is not in the object map: the owner was erased (or replaced, as
+  // when a POLYLINE became an LWPOLYLINE) and its children were left in the
+  // file. Counts it as an orphaned entity and returns true; returns false
+  // when the owner is in the file, or when the child cannot be read.
+  bool countLegacyChildOrphan(const objHandle &object, dwgBuffer &body,
+                              std::uint32_t bodyBits, bool isSeqEnd,
+                              DwgIntegrityAddressSpace offsetSpace) noexcept;
   void recordErasedBlockReference(const objHandle &object,
                                   std::uint32_t blockRecordHandle,
                                   DwgIntegrityAddressSpace offsetSpace) noexcept;
@@ -1283,6 +1291,13 @@ public:
   /// Per-object parseDwg failures accumulated in readDwgObjects. Mirrors
   /// m_entityParseFailures — non-fatal warnings tracked for caller reporting.
   size_t m_objectParseFailures = 0;
+  /// Object-section frames that no phase claimed and that belong to
+  /// nothing: the BLOCK and ENDBLK of an erased block record or an older
+  /// definition of a live one, and table records their table no longer
+  /// lists. Skipped and counted here, not in m_objectParseFailures.
+  std::uint64_t m_unclaimedObjectFrames = 0;
+  /// Set by readDwgObject when it skipped such a frame.
+  bool m_objectFrameUnclaimed = false;
   /// CLASSES-section CRC mismatches (warn-only compatibility policy). Zero
   /// CRC fields are treated as absent for legacy writers; non-zero
   /// mismatches are surfaced via dwgRW::getClassesCrcMismatch().

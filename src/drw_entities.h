@@ -1625,7 +1625,8 @@ public:
     std::uint32_t styleHandle;           /*!< H / DXF 340 */
     std::vector<DRW_MLineVertex> vertlist;
 private:
-    static constexpr std::int32_t kMaxDxfVertices = 5000;
+    // numVerts is 16-bit; long MLINEs (road markings) exceed 5000 vertices.
+    static constexpr std::int32_t kMaxDxfVertices = 65535;
     static constexpr std::int32_t kMaxDxfLines = 255;
     static constexpr std::int32_t kMaxDxfParameters = 5000;
 

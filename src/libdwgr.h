@@ -640,6 +640,11 @@ public:
     /// dimension block's BLOCK, ENDBLK and contents). Each is also counted by
     /// getEntityParseFailures.
     size_t getOrphanedEntities() const;
+    /// Object-section frames skipped because they belong to nothing: the
+    /// BLOCK and ENDBLK of an erased block record or of an older definition
+    /// of a live one, and table records their table no longer lists. Not
+    /// counted by getObjectParseFailures.
+    size_t getUnclaimedObjects() const;
     /// CLASSES-section CRC mismatches (warn-only compatibility policy). Zero
     /// CRC fields are treated as absent for legacy writers; non-zero
     /// mismatches are surfaced as a non-fatal diagnostic.
@@ -805,6 +810,8 @@ private:
     size_t m_danglingBlockRecords { 0 };
     /// Captured from reader->m_orphanedEntityRejections before reader.reset().
     size_t m_orphanedEntities { 0 };
+    /// Captured from reader->m_unclaimedObjectFrames before reader.reset().
+    size_t m_unclaimedObjects { 0 };
     /// Captured from reader->m_classesCrcMismatch before reader.reset()
     /// so getClassesCrcMismatch() works post-read.
     size_t m_classesCrcMismatch { 0 };

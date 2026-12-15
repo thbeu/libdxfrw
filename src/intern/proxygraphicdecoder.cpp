@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "../drw_entities.h"
@@ -170,6 +171,36 @@ struct DrawState {
     std::string lineType;          // empty == inherit parent
 };
 
+// AutoCAD writes 1e20 (its "undefined" value, as in empty $EXTMIN) for the
+// points of proxy graphics that have no place, e.g. hidden Civil 3D label
+// parts. Such a primitive draws nothing useful but stretches the extents
+// to 1e20, so it is skipped, as one with non-finite points.
+bool undefinedCoordinate(double value) noexcept {
+    return !std::isfinite(value) || std::fabs(value) >= 1e20;
+}
+bool undefinedPoint(const DRW_Coord& point) noexcept {
+    return undefinedCoordinate(point.x) || undefinedCoordinate(point.y)
+        || undefinedCoordinate(point.z);
+}
+template<typename T>
+bool hasUndefinedPoint(const T& value) {
+    if constexpr (std::is_base_of<DRW_LWPolyline, T>::value) {
+        for (const DRW_Vertex2D& vertex : value.vertlist)
+            if (undefinedCoordinate(vertex.x) || undefinedCoordinate(vertex.y))
+                return true;
+        return false;
+    } else if constexpr (std::is_base_of<DRW_Polyline, T>::value) {
+        for (const auto& vertex : value.vertlist)
+            if (vertex && undefinedPoint(vertex->basePoint))
+                return true;
+        return false;
+    } else if constexpr (std::is_base_of<DRW_Point, T>::value) {
+        return undefinedPoint(value.basePoint);
+    } else {
+        return false;
+    }
+}
+
 class DecodeContext {
 public:
     DecodeContext(DRW_ProxyGraphicSink& sink,
@@ -182,6 +213,8 @@ public:
               bool (DRW_ProxyGraphicSink::*callback)(const T&)) {
         if (!m_result.completed())
             return false;
+        if (hasUndefinedPoint(value))
+            return true; // skipped, see hasUndefinedPoint
         if (m_result.emittedPrimitiveCount >= m_limits.maxPrimitiveCount) {
             fail(DRW_ProxyGraphicStopReason::PrimitiveLimit);
             return false;

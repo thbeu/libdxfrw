@@ -1170,6 +1170,7 @@ public:
     m_updateStatus.clear();
     m_customDataCount = 0;
     m_customData.clear();
+    m_dataMap.clear();
     m_hardOwnerHandle = 0;
     m_dxfInDataLinkBody = false;
     m_dxfInCustomData = false;
@@ -1203,6 +1204,9 @@ public:
   UTF8STRING m_updateStatus;
   std::int32_t m_customDataCount = 0;
   std::vector<DRW_DataLinkCustomData> m_customData;
+  //! DWG CUSTOMDATA map: a key and its value per entry (DXF 300 and the
+  //! value groups between DATAMAP_BEGIN and DATAMAP_END).
+  std::vector<std::pair<UTF8STRING, DRW_Variant>> m_dataMap;
   std::uint32_t m_hardOwnerHandle = 0;
 
 private:
@@ -3050,13 +3054,15 @@ public:
   // DATATABLE is an object class — keep it off the MESH ordinal.
   static constexpr std::uint16_t kDwgClassNum = 531;
 
-  //! One cell of a DATATABLE column.  A cell always carries all three
-  //! variants on the wire (long/double/string); the column's type selects
-  //! which one is meaningful.
+  //! One cell of a DATATABLE column. The column's type selects the value
+  //! the cell holds and the only one on the wire: 1 long, 2 double, 3 text,
+  //! 4 point, 6 object (a handle in the handle stream).
   struct Row {
-    std::int32_t dataLong = 0; /*!< DXF 93 */
-    double dataDouble = 0.0;   /*!< DXF 40 */
-    UTF8STRING dataString;     /*!< DXF 3 */
+    std::int32_t dataLong = 0;      /*!< DXF 93 */
+    double dataDouble = 0.0;        /*!< DXF 40 */
+    UTF8STRING dataString;          /*!< DXF 3 */
+    DRW_Coord dataPoint;            /*!< DXF 10 */
+    std::uint32_t dataHandle = 0;   /*!< DXF 360 */
   };
   //! One DATATABLE column: a cell type, a column name and the rows.
   struct Column {
@@ -3150,7 +3156,9 @@ class DRW_SortEntsTable : public DRW_TableEntry {
   SETOBJFRIENDS
 public:
   static constexpr std::uint16_t kDwgClassNum = 514;
-  static constexpr std::size_t kMaxEntries = 100000;
+  // One entry per drawn entity of a space or block: large drawings hold
+  // several hundred thousand; the reader bounds the count by the object size.
+  static constexpr std::size_t kMaxEntries = 10000000;
 
   DRW_SortEntsTable() { reset(); }
   void reset() {

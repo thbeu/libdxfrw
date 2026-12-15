@@ -92,7 +92,9 @@ constexpr std::int32_t kMaxSplineDegree = 1024;
 constexpr std::int32_t kMaxHatchItems = DRW_Hatch::kMaxDxfItems;
 constexpr std::int32_t kMaxMInsertCount =
     std::numeric_limits<std::int16_t>::max();
-constexpr std::int32_t kMaxViewportFrozenLayers = 512;
+// A viewport may freeze any number of a drawing's layers (corpus: more
+// than 512 in drawings with 1500 layers); the handles are read bounded.
+constexpr std::int32_t kMaxViewportFrozenLayers = 1 << 20;
 constexpr std::int32_t kMaxMTextColumnHeights = 4096;
 constexpr std::int32_t kMaxMLeaderItems = 5000;
 constexpr std::int32_t kMaxLeaderVertices = 5000;
@@ -245,15 +247,19 @@ std::uint64_t tableBodyEndBit(DRW::Version version,
     return objectSize;
 }
 
+// A count stored as BL, or as BS when bitShort (e.g. the HATCH pattern
+// line and dash counts: a BS of 256 or more is not a BL).
 bool readTableBodyCount(DRW::Version version, dwgBuffer *buf,
                         std::uint64_t objectSize, std::uint32_t maximum,
                         std::uint32_t minimumBitsPerItem,
-                        std::uint32_t& value) {
+                        std::uint32_t& value, bool bitShort = false) {
     if (buf == nullptr || !buf->isGood())
         return false;
 
     dwgBuffer probe = buf->forkIndependent();
-    const std::int32_t parsed = probe.getBitLong();
+    const std::int32_t parsed = bitShort
+        ? static_cast<std::int32_t>(probe.getBitShort())
+        : probe.getBitLong();
     if (!probe.isGood() || parsed < 0
         || static_cast<std::uint32_t>(parsed) > maximum)
         return false;
@@ -488,6 +494,28 @@ bool readBoundedBitDouble(dwgBuffer& buffer, std::uint64_t endBit,
         return false;
     }
     value = parsed;
+    return true;
+}
+
+// A BD whose value only refines the entity (an angle, a parameter, an
+// extent the reader ignores): NaN or infinity, as some files hold, is
+// replaced by fallback instead of failing the entity.
+bool readBoundedBitDoubleOr(dwgBuffer& buffer, std::uint64_t endBit,
+                            double fallback, double& value) {
+    if (!proxyEntityHasBits(buffer, endBit, 2))
+        return false;
+    std::uint8_t selector = 0;
+    if (!peekDwgBits(buffer, 2, selector))
+        return false;
+    if (!proxyEntityHasBits(buffer, endBit, selector == 0 ? 66 : 2))
+        return false;
+    const dwgBuffer::Cursor start = buffer.saveCursor();
+    const double parsed = buffer.getBitDouble();
+    if (!buffer.isGood() || currentDwgBit(&buffer) > endBit) {
+        buffer.restoreCursor(start);
+        return false;
+    }
+    value = std::isfinite(parsed) ? parsed : fallback;
     return true;
 }
 
@@ -1941,7 +1969,10 @@ bool isValidSplineDegree(int degree) {
     return degree >= 1 && degree <= kMaxSplineDegree;
 }
 
-bool isValidControlSplineLayout(int degree, std::int32_t knotCount, std::int32_t controlCount) {
+// A periodic spline (flag 2) is stored with one knot more than control
+// points, the period's knots; an open one with control + degree + 1.
+bool isValidControlSplineLayout(int degree, std::int32_t knotCount, std::int32_t controlCount,
+                                bool periodic = false) {
     if (!isValidSplineDegree(degree) || !isValidCount(knotCount, kMaxSplineItems) ||
         !isValidCount(controlCount, kMaxSplineItems)) {
         return false;
@@ -1950,14 +1981,18 @@ bool isValidControlSplineLayout(int degree, std::int32_t knotCount, std::int32_t
     if (controlCount < degree + 1) {
         return false;
     }
+    if (periodic && knotCount == controlCount + 1)
+        return true;
 
     const std::int64_t expectedKnots = static_cast<std::int64_t>(controlCount) + degree + 1;
     return expectedKnots <= kMaxSplineItems && knotCount == expectedKnots;
 }
 
+// A fit spline with a single fit point occurs (an AutoCAD spline collapsed
+// to a point); it is read and draws nothing.
 bool isValidFitSplineLayout(int degree, std::int32_t fitCount) {
     return isValidSplineDegree(degree) && isValidCount(fitCount, kMaxSplineItems) &&
-           fitCount >= 2;
+           fitCount >= 1;
 }
 
 bool differsFromUnitWeight(double weight) {
@@ -2278,8 +2313,7 @@ bool readTableCadValue(DRW::Version version, dwgBuffer *buf, dwgBuffer *strBuf,
     // carry a payload: R2007 cells hold flags 6 (title/data text) and 2
     // (merged text), both with a kGeneral payload, and only flags 3 (empty
     // cell) has none. Testing `& 3` skips those payloads and desynchronises
-    // every later cell. The FIELD object reads the same structure but tests
-    // `& 3` (libredwg dwg_spec_shared.h); do not unify the two masks.
+    // every later cell. FIELD values (readCadValue) use the same rule.
     const bool emptyR2007Value = version > DRW::AC1018 && (value.m_formatFlags & 1);
     if (!emptyR2007Value) {
         switch (value.m_dataType) {
@@ -5006,7 +5040,7 @@ bool DRW_Point::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
                                   version > DRW::AC1014, parsedThickness)
         || !readBoundedExtrusion(bodyProbe, bodyEndBit,
                                  version > DRW::AC1014, parsedExtrusion)
-        || !readBoundedBitDouble(bodyProbe, bodyEndBit, parsedXAxisAngle)
+        || !readBoundedBitDoubleOr(bodyProbe, bodyEndBit, 0.0, parsedXAxisAngle)
         || !std::isfinite(parsedBasePoint.x)
         || !std::isfinite(parsedBasePoint.y)
         || !std::isfinite(parsedBasePoint.z)
@@ -9772,12 +9806,17 @@ bool DRW_TableContentObject::parseDwg(DRW::Version version, dwgBuffer *buf, std:
         reset();
         return false;
     };
-    if (buf == nullptr || version <= DRW::AC1018)
+    if (buf == nullptr)
         return fail();
 
+    // R2000/R2004 files keep TABLECONTENT as round-trip data of AutoCAD 2008+
+    // tables: the same body, with the strings in the data stream and the
+    // handle stream at objSize.
+    const bool detachedStrings = version > DRW::AC1018;
     dwgBuffer sBuff = *buf;
-    sBuff.setVariableTextByteLength(true);
-    dwgBuffer *sBuf = &sBuff;
+    if (detachedStrings)
+        sBuff.setVariableTextByteLength(true);
+    dwgBuffer *sBuf = detachedStrings ? &sBuff : buf;
     bool ret = DRW_TableEntry::parseDwg(version, buf, sBuf, bs);
     DRW_DBG("\n************************** parsing table content object ************************\n");
     if (!ret)
@@ -9785,9 +9824,17 @@ bool DRW_TableContentObject::parseDwg(DRW::Version version, dwgBuffer *buf, std:
 
     dwgBuffer bodyBuff = *buf;
     dwgBuffer *bodyBuf = &bodyBuff;
+    if (!detachedStrings)
+        sBuf = bodyBuf;
 
     dwgBuffer hBuff = *buf;
-    seekTableObjectHandleStream(version, &hBuff, objSize);
+    if (detachedStrings) {
+        seekTableObjectHandleStream(version, &hBuff, objSize);
+    } else if (objSize == 0 || !hBuff.setPosition(objSize >> 3)) {
+        return fail();
+    } else {
+        hBuff.setBitPos(static_cast<std::uint8_t>(objSize & 7));
+    }
     std::uint64_t handleEndBit = 0;
     if (!dwgHandleStreamEndBit(*buf, version, objSize, bs, handleEndBit))
         return fail();
@@ -9801,8 +9848,10 @@ bool DRW_TableContentObject::parseDwg(DRW::Version version, dwgBuffer *buf, std:
 
     DRW_TableContent parsedContent;
     TableDwgBounds tableBounds;
-    tableBounds.bodyEndBit = tableBodyEndBit(version, sBuf, objSize);
-    tableBounds.stringEndBit = proxyEntityEndBit(*sBuf, 0);
+    tableBounds.bodyEndBit = detachedStrings
+        ? tableBodyEndBit(version, sBuf, objSize) : objSize;
+    tableBounds.stringEndBit = detachedStrings
+        ? proxyEntityEndBit(*sBuf, 0) : objSize;
     tableBounds.handleEndBit = handleEndBit;
     const bool parseComplete = parseTableContent(
         version, bodyBuf, sBuf, &hBuff, parsedContent, tableBounds);
@@ -10453,14 +10502,16 @@ bool DRW_MLine::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
     DRW_Coord parsedExtPoint;
     std::uint16_t parsedOpenClosed = 0;
     std::uint8_t parsedNumLines = 0;
-    std::uint16_t parsedNumVerts = 0;
+    std::int32_t parsedNumVerts = 0;
     if (!readBoundedBitDouble(*buf, bodyEndBit, parsedScale)
         || !readBoundedRawChar8(*buf, bodyEndBit, parsedJustification)
         || !readBoundedBitCoord(*buf, bodyEndBit, parsedBasePoint)
         || !readBoundedExtrusion(*buf, bodyEndBit, false, parsedExtPoint)
         || !readBoundedBitShort(*buf, bodyEndBit, parsedOpenClosed)
         || !readBoundedRawChar8(*buf, bodyEndBit, parsedNumLines)
-        || !readBoundedBitShort(*buf, bodyEndBit, parsedNumVerts))
+        // A BL, not the BS of libredwg and the ODA spec: from 256 vertices
+        // on its 32-bit form is in the file (corpus R2004 and R2018 MLINEs).
+        || !readBoundedBitLong(*buf, bodyEndBit, parsedNumVerts))
         return fail();
     if (!std::isfinite(parsedScale)
         || !std::isfinite(parsedBasePoint.x)
@@ -10476,7 +10527,7 @@ bool DRW_MLine::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
     DRW_DBG(" lines: "); DRW_DBG(static_cast<int>(parsedNumLines));
     DRW_DBG(" verts: "); DRW_DBG(parsedNumVerts); DRW_DBG("\n");
     if (!buf->isGood()
-        || !isValidCount(static_cast<std::int32_t>(parsedNumVerts), kMaxDxfVertices)
+        || !isValidCount(parsedNumVerts, kMaxDxfVertices)
         || !isValidCount(static_cast<std::int32_t>(parsedNumLines), kMaxDxfLines))
         return fail();
 
@@ -10527,8 +10578,7 @@ bool DRW_MLine::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
                 return fail();
             for (int s = 0; s < nSeg; ++s) {
                 double value = 0.0;
-                if (!readBoundedBitDouble(*buf, bodyEndBit, value)
-                    || !std::isfinite(value))
+                if (!readBoundedBitDoubleOr(*buf, bodyEndBit, 0.0, value))
                     return fail();
                 vtx.segParms[li].push_back(value);
             }
@@ -10547,8 +10597,7 @@ bool DRW_MLine::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
                 return fail();
             for (int f = 0; f < nFill; ++f) {
                 double value = 0.0;
-                if (!readBoundedBitDouble(*buf, bodyEndBit, value)
-                    || !std::isfinite(value))
+                if (!readBoundedBitDoubleOr(*buf, bodyEndBit, 0.0, value))
                     return fail();
                 vtx.areaFillParms[li].push_back(value);
             }
@@ -10598,7 +10647,7 @@ bool DRW_MLine::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
     extPoint = parsedExtPoint;
     openClosed = parsedOpenClosed;
     numLines = parsedNumLines;
-    numVerts = parsedNumVerts;
+    numVerts = static_cast<std::uint16_t>(parsedNumVerts);
     styleHandle = parsedStyleHandle;
     vertlist = std::move(parsedVertices);
     return true;
@@ -12994,15 +13043,15 @@ bool DRW_MText::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
     if (!readBoundedBitCoord(*buf, bodyEndBit, parsedBasePoint)
         || !readBoundedBitCoord(*buf, bodyEndBit, parsedExtrusion)
         || !readBoundedBitCoord(*buf, bodyEndBit, parsedXAxisDirection)
-        || !readBoundedBitDouble(*buf, bodyEndBit, parsedWidthScale)
+        || !readBoundedBitDoubleOr(*buf, bodyEndBit, 0.0, parsedWidthScale)
         || (version > DRW::AC1018
-            && !readBoundedBitDouble(*buf, bodyEndBit,
-                                     parsedRectangleHeight))
+            && !readBoundedBitDoubleOr(*buf, bodyEndBit, 0.0,
+                                       parsedRectangleHeight))
         || !readBoundedBitDouble(*buf, bodyEndBit, parsedHeight)
         || !readBoundedBitShort(*buf, bodyEndBit, parsedAttachment)
         || !readBoundedBitShort(*buf, bodyEndBit, parsedDrawingDirection)
-        || !readBoundedBitDouble(*buf, bodyEndBit, ignoredExtentsHeight)
-        || !readBoundedBitDouble(*buf, bodyEndBit, ignoredExtentsWidth)
+        || !readBoundedBitDoubleOr(*buf, bodyEndBit, 0.0, ignoredExtentsHeight)
+        || !readBoundedBitDoubleOr(*buf, bodyEndBit, 0.0, ignoredExtentsWidth)
         || !readText(parsedText))
         return fail();
 
@@ -14489,7 +14538,7 @@ bool DRW_MPolygon::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t 
         doubleflag = parsedDoubleFlag;
         std::uint32_t parsedDeflines = 0;
         if (!readTableBodyCount(version, buf, objSize, kMaxHatchItems, 12,
-                                parsedDeflines))
+                                parsedDeflines, true))
             return fail();
         if (!DRW::reserve(patternLines, parsedDeflines))
             return fail();
@@ -14509,7 +14558,7 @@ bool DRW_MPolygon::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t 
                 return fail();
             std::uint32_t numDashL = 0;
             if (!readTableBodyCount(version, buf, objSize, kMaxHatchItems, 2,
-                                    numDashL)
+                                    numDashL, true)
                 || !proxyEntityHasBits(
                     *buf, bodyEndBit, static_cast<std::uint64_t>(numDashL) * 2u)
                 || !DRW::reserve(patternLine.dashList, numDashL))
@@ -15046,7 +15095,7 @@ bool DRW_Hatch::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
         doubleflag = parsedDoubleFlag;
         std::uint32_t parsedDeflines = 0;
         if (!readTableBodyCount(version, buf, objSize, kMaxHatchItems, 12,
-                                parsedDeflines))
+                                parsedDeflines, true))
             return fail();
         deflines = static_cast<int>(parsedDeflines);
         for (std::uint32_t i = 0 ; i < parsedDeflines; ++i){
@@ -15064,7 +15113,7 @@ bool DRW_Hatch::parseDwg(DRW::Version version, dwgBuffer *buf, std::uint32_t bs)
                 return fail();
             std::uint32_t numDashL = 0;
             if (!readTableBodyCount(version, buf, objSize, kMaxHatchItems, 2,
-                                    numDashL)
+                                    numDashL, true)
                 || !proxyEntityHasBits(
                     *buf, bodyEndBit, static_cast<std::uint64_t>(numDashL) * 2u)
                 || !DRW::reserve(patternLine.dashList, numDashL))
@@ -15478,7 +15527,8 @@ bool DRW_Spline::validatePayloadFields(bool allowMixedLists) const {
     if (!fitlist.empty() && !controllist.empty())
         return isValidControlSplineLayout(
                    degree, static_cast<std::int32_t>(knotslist.size()),
-                   static_cast<std::int32_t>(controllist.size()))
+                   static_cast<std::int32_t>(controllist.size()),
+                   (flags & 2) != 0)
             && isValidFitSplineLayout(
                    degree, static_cast<std::int32_t>(fitlist.size()));
     if (!fitlist.empty())
@@ -15486,7 +15536,7 @@ bool DRW_Spline::validatePayloadFields(bool allowMixedLists) const {
             degree, static_cast<std::int32_t>(fitlist.size()));
     return isValidControlSplineLayout(
         degree, static_cast<std::int32_t>(knotslist.size()),
-        static_cast<std::int32_t>(controllist.size()));
+        static_cast<std::int32_t>(controllist.size()), (flags & 2) != 0);
 }
 
 bool DRW_Helix::validateDxf() const {
@@ -15733,7 +15783,7 @@ bool DRW_Spline::parseDwgSplineBody(DRW::Version version, dwgBuffer *buf){
             return false;
         }
         ncontrol = static_cast<std::int32_t>(parsedControlCount);
-        if (!isValidControlSplineLayout(degree, nknots, ncontrol)) {
+        if (!isValidControlSplineLayout(degree, nknots, ncontrol, periodic)) {
             DRW_DBG("\ndwg Spline, invalid control layout degree/knots/control: ");
             DRW_DBG(degree); DRW_DBG("/"); DRW_DBG(nknots); DRW_DBG("/");
             DRW_DBG(ncontrol); DRW_DBG("\n");
@@ -18836,8 +18886,8 @@ bool DRW_Surface::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t
         }
         case DRW::REVOLVEDSURFACE: {
             const auto *surface = static_cast<const DRW_RevolvedSurface *>(this);
-            return surface->classId <= std::numeric_limits<std::int32_t>::max()
-                && surface->id <= std::numeric_limits<std::int32_t>::max()
+            return surface->classId <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
+                && surface->id <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
                 && finiteSurfaceCoord(surface->axisPoint)
                 && finiteSurfaceCoord(surface->axisVector)
                 && std::isfinite(surface->revolveAngle)
@@ -18852,9 +18902,9 @@ bool DRW_Surface::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t
             const auto *surface = static_cast<const DRW_SweptSurface *>(this);
             return surface->classVersion <= 10
                 && surface->sweepEntityId
-                    <= std::numeric_limits<std::int32_t>::max()
+                    <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
                 && surface->pathEntityId
-                    <= std::numeric_limits<std::int32_t>::max()
+                    <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
                 && surface->sweepData.size()
                     <= DRW_SweptSurface::kMaxSweepDataSize
                 && surface->pathData.size()
@@ -19015,8 +19065,8 @@ bool DRW_Surface::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t
         }
         case DRW::REVOLVEDSURFACE: {
             const auto *surface = static_cast<const DRW_RevolvedSurface *>(this);
-            if (surface->classId > std::numeric_limits<std::int32_t>::max()
-                || surface->id > std::numeric_limits<std::int32_t>::max()
+            if (surface->classId > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
+                || surface->id > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
                 || !finiteSurfaceCoord(surface->axisPoint)
                 || !finiteSurfaceCoord(surface->axisVector)
                 || !std::isfinite(surface->revolveAngle)
@@ -19046,8 +19096,8 @@ bool DRW_Surface::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t
         case DRW::SWEPTSURFACE: {
             const auto *surface = static_cast<const DRW_SweptSurface *>(this);
             if (surface->classVersion > 10
-                || surface->sweepEntityId > std::numeric_limits<std::int32_t>::max()
-                || surface->pathEntityId > std::numeric_limits<std::int32_t>::max()
+                || surface->sweepEntityId > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
+                || surface->pathEntityId > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())
                 || surface->sweepData.size() > DRW_SweptSurface::kMaxSweepDataSize
                 || surface->pathData.size() > DRW_SweptSurface::kMaxSweepDataSize
                 || !std::isfinite(surface->draftAngle)
@@ -22215,7 +22265,7 @@ bool DRW_MLine::encodeDwg(DRW::Version version, dwgBufferW *buf, std::uint32_t b
     buf->putExtrusion(extPoint, false);  // false = pre-2000 style (getExtrusion(false) in parser)
     buf->putBitShort(static_cast<std::uint16_t>(openClosed));
     buf->putRawChar8(numLines);
-    buf->putBitShort(numVerts);
+    buf->putBitLong(static_cast<std::int32_t>(numVerts));
 
     for (const auto& vtx : vertlist) {
         buf->put3BitDouble(vtx.position);

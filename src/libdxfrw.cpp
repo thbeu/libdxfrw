@@ -539,7 +539,8 @@ std::string dxfFieldHandleText(std::uint32_t handle) {
 
 bool dxfFieldValuePayloadIsSuppressed(
     DRW::Version version, const DRW_CadValue& value) {
-    return version > DRW::AC1018 && (value.m_formatFlags & 3) != 0;
+    // Bit 0 alone marks the payload absent (as in DWG, readCadValue).
+    return version > DRW::AC1018 && (value.m_formatFlags & 1) != 0;
 }
 
 bool dxfFieldValueHasData(const DRW_CadValue& value) {

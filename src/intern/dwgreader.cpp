@@ -33,6 +33,12 @@
 #include <utility>
 
 namespace {
+// A switch value no fixed DWG type has: routes a declared class that the
+// reader maps to no fixed type to the default, class-name dispatch.
+constexpr int kUnmappedClassDispatch = -1;
+} // namespace
+
+namespace {
 bool isSpaceBlockRecordName(const std::string &name);
 
 bool requiresAggregateDelivery(std::int16_t type) {
@@ -674,6 +680,35 @@ void dwgReader::recordOrphanedEntity(
   }
 }
 
+bool dwgReader::countLegacyChildOrphan(
+    const objHandle &object, dwgBuffer &body, std::uint32_t bodyBits,
+    bool isSeqEnd, DwgIntegrityAddressSpace offsetSpace) noexcept {
+  try {
+    dwgBuffer probe = body.forkIndependent();
+    std::uint32_t owner = DRW::NoHandle;
+    if (isSeqEnd) {
+      DRW_SeqEnd sequenceEnd;
+      if (!sequenceEnd.parseDwg(version, &probe, bodyBits) || !probe.isGood())
+        return false;
+      owner = sequenceEnd.parentHandle;
+    } else {
+      DRW_Vertex vertex;
+      if (!vertex.parseDwg(version, &probe, bodyBits, 0.0) || !probe.isGood())
+        return false;
+      owner = vertex.parentHandle;
+    }
+    if (owner == DRW::NoHandle ||
+        m_dwgSourceFrameIndexes.find(owner) != m_dwgSourceFrameIndexes.end())
+      return false;
+    if (m_orphanedEntityRejections != std::numeric_limits<std::uint64_t>::max())
+      ++m_orphanedEntityRejections;
+    recordOrphanedEntity(object, owner, offsetSpace);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 void dwgReader::recordErasedBlockReference(
     const objHandle &object, std::uint32_t blockRecordHandle,
     DwgIntegrityAddressSpace offsetSpace) noexcept {
@@ -746,16 +781,25 @@ bool dwgReader::classifyDwgSourceFrame(dwgBuffer *dbuf, const objHandle &object,
     return true;
   }
 
+  // Types from 500 on are the file's CLASSES ordinals. The fixed numbers
+  // above 499 (DBCOLOR 1004, WIPEOUT 1109, BLOCKREPRESENTATION 1120 and the
+  // shells 1127-1130, 1176-1197) apply only where the file declares no class
+  // of that number: in a file with that many classes they are ordinary
+  // classes (e.g. RAPIDRTRENDERSETTINGS at 1190, AECC styles at 1109).
+  const bool declaredClass = encodedType > dwgObjType::PROXY_OBJECT &&
+                             classesmap.find(encodedType) != classesmap.end();
   classification.fixedObjectShell =
-      version >= DRW::AC1021 &&
+      version >= DRW::AC1021 && !declaredClass &&
       DRW_UnsupportedObject::isFixedObjectShellType(encodedType);
   const bool fixedEntityShell =
-      version >= DRW::AC1021 &&
+      version >= DRW::AC1021 && !declaredClass &&
       DRW_UnsupportedObject::isFixedEntityShellType(encodedType);
-  const bool fixedObject = dwgObjType::isFixedObject(encodedType);
+  const bool fixedObject =
+      !declaredClass && dwgObjType::isFixedObject(encodedType);
+  const bool fixedWipeout = !declaredClass && encodedType == dwgType::WIPEOUT;
   if (encodedType > dwgObjType::PROXY_OBJECT && !fixedObject &&
       !classification.fixedObjectShell && !fixedEntityShell &&
-      encodedType != dwgType::WIPEOUT) {
+      !fixedWipeout) {
     const auto classIt = classesmap.find(encodedType);
     if (classIt != classesmap.end() && classIt->second != nullptr) {
       classification.resolvedClass = classIt->second;
@@ -773,7 +817,7 @@ bool dwgReader::classifyDwgSourceFrame(dwgBuffer *dbuf, const objHandle &object,
                                ? DwgFrameClassification::Route::Object
                                : DwgFrameClassification::Route::Entity;
   } else if (encodedType > dwgObjType::PROXY_OBJECT && !fixedEntityShell &&
-             encodedType != dwgType::WIPEOUT) {
+             !fixedWipeout) {
     // Unregistered class ids have no on-disk entity/object discriminator.
     // The entity pass only defers ownerless instances, which are preserved
     // as opaque OBJECTS records here.
@@ -3172,174 +3216,180 @@ bool readDwgEed(DRW::Version version, dwgBuffer &buffer,
       DwgEedChunk chunk;
       chunk.appHandle = appHandle.ref;
       dwgBuffer itemBuffer(data.data(), data.size(), buffer.decoder);
-      while (itemBuffer.numRemainingBytes() > 0) {
-        const std::uint8_t code = itemBuffer.getRawChar8();
-        if (!itemBuffer.isGood())
-          return false;
+      // The chunk is bounded by its size and already read. An item that
+      // cannot be decoded (e.g. a string whose length byte is shorter than
+      // its text, as some applications write) drops this chunk only: the
+      // entity and its other chunks are kept.
+      const bool itemsDecoded = [&]() -> bool {
+        while (itemBuffer.numRemainingBytes() > 0) {
+          const std::uint8_t code = itemBuffer.getRawChar8();
+          if (!itemBuffer.isGood())
+            return false;
 
-        switch (code) {
-        case 0: {
-          std::string value;
-          if (version > DRW::AC1018) {
-            if (itemBuffer.numRemainingBytes() < 2)
+          switch (code) {
+          case 0: {
+            std::string value;
+            if (version > DRW::AC1018) {
+              if (itemBuffer.numRemainingBytes() < 2)
+                return false;
+              const std::uint16_t charCount = itemBuffer.getRawShort16();
+              const std::uint64_t byteCount =
+                  static_cast<std::uint64_t>(charCount) * 2U;
+              if (!itemBuffer.isGood() ||
+                  byteCount >
+                      static_cast<std::uint64_t>(itemBuffer.numRemainingBytes()))
+                return false;
+              std::vector<std::uint8_t> bytes;
+              if (!DRW::resize(bytes, static_cast<int>(byteCount)))
+                return false;
+              if (!itemBuffer.getBytes(bytes.data(), bytes.size()) ||
+                  !decodeEedUtf16(bytes, value))
+                return false;
+            } else {
+              if (itemBuffer.numRemainingBytes() < 3)
+                return false;
+              const std::uint8_t length = itemBuffer.getRawChar8();
+              const std::uint16_t codePage = itemBuffer.getBERawShort16();
+              if (!itemBuffer.isGood() || length > itemBuffer.numRemainingBytes())
+                return false;
+              std::string raw;
+              if (!DRW::resize(raw, static_cast<int>(length)))
+                return false;
+              if (length > 0 &&
+                  !itemBuffer.getBytes(
+                      reinterpret_cast<std::uint8_t *>(raw.data()), length))
+                return false;
+              value = decodeEedString(codePage, raw, itemBuffer.decoder);
+            }
+            if (!appendEedItem(chunk, totalItems, 1000, std::move(value)))
               return false;
-            const std::uint16_t charCount = itemBuffer.getRawShort16();
-            const std::uint64_t byteCount =
-                static_cast<std::uint64_t>(charCount) * 2U;
-            if (!itemBuffer.isGood() ||
-                byteCount >
-                    static_cast<std::uint64_t>(itemBuffer.numRemainingBytes()))
+            break;
+          }
+          case 2: {
+            if (itemBuffer.numRemainingBytes() < 1)
               return false;
-            std::vector<std::uint8_t> bytes;
-            if (!DRW::resize(bytes, static_cast<int>(byteCount)))
+            const std::uint8_t control = itemBuffer.getRawChar8();
+            if (!itemBuffer.isGood() || control > 1)
               return false;
-            if (!itemBuffer.getBytes(bytes.data(), bytes.size()) ||
-                !decodeEedUtf16(bytes, value))
+            if (!appendEedItem(chunk, totalItems, 1002,
+                               std::string(control == 0 ? "{" : "}")))
               return false;
-          } else {
-            if (itemBuffer.numRemainingBytes() < 3)
+            break;
+          }
+          case 3: {
+            // Eight bytes, most significant first, like the entity handle (code 5).
+            if (itemBuffer.numRemainingBytes() < 8)
+              return false;
+            std::uint64_t ref = 0;
+            if (!readEedRawHandle(itemBuffer, ref))
+              return false;
+            const std::size_t index = chunk.items.size();
+            char text[24]{};
+            std::snprintf(text, sizeof(text), "%llX",
+                          static_cast<unsigned long long>(ref));
+            if (!appendEedItem(chunk, totalItems, 1003, std::string{text}, true))
+              return false;
+            chunk.items.back().setDwgRawLayerReference(ref, version);
+            // EED layer references are always eight bytes on disk. Keep
+            // a valid wide reference even though the in-memory layer map
+            // is currently keyed by 32-bit DWG handles.
+            // Try LibreCAD's old byte order only when the canonical value is
+            // too wide; parseAttribs() still requires an existing layer.
+            std::uint64_t layer = ref;
+            if (layer > std::numeric_limits<std::uint32_t>::max())
+              layer = byteSwapped(ref);
+            if (layer <= std::numeric_limits<std::uint32_t>::max())
+              chunk.layerRefs.push_back(
+                  {index, static_cast<std::uint32_t>(layer)});
+            break;
+          }
+          case 4: {
+            if (itemBuffer.numRemainingBytes() < 1)
               return false;
             const std::uint8_t length = itemBuffer.getRawChar8();
-            const std::uint16_t codePage = itemBuffer.getBERawShort16();
             if (!itemBuffer.isGood() || length > itemBuffer.numRemainingBytes())
               return false;
-            std::string raw;
-            if (!DRW::resize(raw, static_cast<int>(length)))
+            std::vector<std::uint8_t> value;
+            if (!DRW::resize(value, static_cast<int>(length)))
               return false;
-            if (length > 0 &&
-                !itemBuffer.getBytes(
-                    reinterpret_cast<std::uint8_t *>(raw.data()), length))
+            if (length > 0 && !itemBuffer.getBytes(value.data(), value.size()))
               return false;
-            value = decodeEedString(codePage, raw, itemBuffer.decoder);
+            if (!appendEedItem(chunk, totalItems, 1004, std::move(value)))
+              return false;
+            break;
           }
-          if (!appendEedItem(chunk, totalItems, 1000, std::move(value)))
+          case 5: {
+            if (itemBuffer.numRemainingBytes() < 8)
+              return false;
+            std::uint64_t ref = 0;
+            if (!readEedRawHandle(itemBuffer, ref))
+              return false;
+            char text[24]{};
+            std::snprintf(text, sizeof(text), "%llX",
+                          static_cast<unsigned long long>(ref));
+            if (!appendEedItem(chunk, totalItems, 1005, std::string{text}))
+              return false;
+            break;
+          }
+          case 10:
+          case 11:
+          case 12:
+          case 13: {
+            if (itemBuffer.numRemainingBytes() < 24)
+              return false;
+            DRW_Coord value;
+            value.x = itemBuffer.getRawDouble();
+            value.y = itemBuffer.getRawDouble();
+            value.z = itemBuffer.getRawDouble();
+            if (!itemBuffer.isGood())
+              return false;
+            if (!appendEedItem(chunk, totalItems, 1000 + code, value))
+              return false;
+            break;
+          }
+          case 40:
+          case 41:
+          case 42: {
+            if (itemBuffer.numRemainingBytes() < 8)
+              return false;
+            const double value = itemBuffer.getRawDouble();
+            if (!itemBuffer.isGood())
+              return false;
+            if (!appendEedItem(chunk, totalItems, 1000 + code, value))
+              return false;
+            break;
+          }
+          case 70: {
+            if (itemBuffer.numRemainingBytes() < 2)
+              return false;
+            const auto value =
+                static_cast<std::int16_t>(itemBuffer.getRawShort16());
+            if (!itemBuffer.isGood())
+              return false;
+            if (!appendEedItem(chunk, totalItems, 1070,
+                               static_cast<std::int32_t>(value)))
+              return false;
+            break;
+          }
+          case 71: {
+            if (itemBuffer.numRemainingBytes() < 4)
+              return false;
+            const auto value =
+                static_cast<std::int32_t>(itemBuffer.getRawLong32());
+            if (!itemBuffer.isGood())
+              return false;
+            if (!appendEedItem(chunk, totalItems, 1071, value))
+              return false;
+            break;
+          }
+          default:
             return false;
-          break;
+          }
         }
-        case 2: {
-          if (itemBuffer.numRemainingBytes() < 1)
-            return false;
-          const std::uint8_t control = itemBuffer.getRawChar8();
-          if (!itemBuffer.isGood() || control > 1)
-            return false;
-          if (!appendEedItem(chunk, totalItems, 1002,
-                             std::string(control == 0 ? "{" : "}")))
-            return false;
-          break;
-        }
-        case 3: {
-          // Eight bytes, most significant first, like the entity handle (code 5).
-          if (itemBuffer.numRemainingBytes() < 8)
-            return false;
-          std::uint64_t ref = 0;
-          if (!readEedRawHandle(itemBuffer, ref))
-            return false;
-          const std::size_t index = chunk.items.size();
-          char text[24]{};
-          std::snprintf(text, sizeof(text), "%llX",
-                        static_cast<unsigned long long>(ref));
-          if (!appendEedItem(chunk, totalItems, 1003, std::string{text}, true))
-            return false;
-          chunk.items.back().setDwgRawLayerReference(ref, version);
-          // EED layer references are always eight bytes on disk. Keep
-          // a valid wide reference even though the in-memory layer map
-          // is currently keyed by 32-bit DWG handles.
-          // Try LibreCAD's old byte order only when the canonical value is
-          // too wide; parseAttribs() still requires an existing layer.
-          std::uint64_t layer = ref;
-          if (layer > std::numeric_limits<std::uint32_t>::max())
-            layer = byteSwapped(ref);
-          if (layer <= std::numeric_limits<std::uint32_t>::max())
-            chunk.layerRefs.push_back(
-                {index, static_cast<std::uint32_t>(layer)});
-          break;
-        }
-        case 4: {
-          if (itemBuffer.numRemainingBytes() < 1)
-            return false;
-          const std::uint8_t length = itemBuffer.getRawChar8();
-          if (!itemBuffer.isGood() || length > itemBuffer.numRemainingBytes())
-            return false;
-          std::vector<std::uint8_t> value;
-          if (!DRW::resize(value, static_cast<int>(length)))
-            return false;
-          if (length > 0 && !itemBuffer.getBytes(value.data(), value.size()))
-            return false;
-          if (!appendEedItem(chunk, totalItems, 1004, std::move(value)))
-            return false;
-          break;
-        }
-        case 5: {
-          if (itemBuffer.numRemainingBytes() < 8)
-            return false;
-          std::uint64_t ref = 0;
-          if (!readEedRawHandle(itemBuffer, ref))
-            return false;
-          char text[24]{};
-          std::snprintf(text, sizeof(text), "%llX",
-                        static_cast<unsigned long long>(ref));
-          if (!appendEedItem(chunk, totalItems, 1005, std::string{text}))
-            return false;
-          break;
-        }
-        case 10:
-        case 11:
-        case 12:
-        case 13: {
-          if (itemBuffer.numRemainingBytes() < 24)
-            return false;
-          DRW_Coord value;
-          value.x = itemBuffer.getRawDouble();
-          value.y = itemBuffer.getRawDouble();
-          value.z = itemBuffer.getRawDouble();
-          if (!itemBuffer.isGood())
-            return false;
-          if (!appendEedItem(chunk, totalItems, 1000 + code, value))
-            return false;
-          break;
-        }
-        case 40:
-        case 41:
-        case 42: {
-          if (itemBuffer.numRemainingBytes() < 8)
-            return false;
-          const double value = itemBuffer.getRawDouble();
-          if (!itemBuffer.isGood())
-            return false;
-          if (!appendEedItem(chunk, totalItems, 1000 + code, value))
-            return false;
-          break;
-        }
-        case 70: {
-          if (itemBuffer.numRemainingBytes() < 2)
-            return false;
-          const auto value =
-              static_cast<std::int16_t>(itemBuffer.getRawShort16());
-          if (!itemBuffer.isGood())
-            return false;
-          if (!appendEedItem(chunk, totalItems, 1070,
-                             static_cast<std::int32_t>(value)))
-            return false;
-          break;
-        }
-        case 71: {
-          if (itemBuffer.numRemainingBytes() < 4)
-            return false;
-          const auto value =
-              static_cast<std::int32_t>(itemBuffer.getRawLong32());
-          if (!itemBuffer.isGood())
-            return false;
-          if (!appendEedItem(chunk, totalItems, 1071, value))
-            return false;
-          break;
-        }
-        default:
-          return false;
-        }
-      }
-      if (!itemBuffer.isGood() || itemBuffer.numRemainingBytes() != 0)
-        return false;
-      staged.push_back(std::move(chunk));
+        return itemBuffer.isGood() && itemBuffer.numRemainingBytes() == 0;
+      }();
+      if (itemsDecoded)
+        staged.push_back(std::move(chunk));
     }
     chunks = std::move(staged);
     return true;
@@ -10279,14 +10329,20 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
     // that range are file-local CLASSES ordinals and must be resolved before
     // dispatch.
     const DRW_Class *resolvedClass = nullptr;
+    // A declared class wins over a fixed shell number (see
+    // classifyDwgSourceFrame).
+    const bool declaredClass = oType > dwgObjType::PROXY_OBJECT &&
+                               classesmap.find(oType) != classesmap.end();
     const bool fixedEntityShell =
-        version >= DRW::AC1021 &&
+        version >= DRW::AC1021 && !declaredClass &&
         DRW_UnsupportedObject::isFixedEntityShellType(oType);
     const bool fixedObjectShell =
-        version >= DRW::AC1021 &&
+        version >= DRW::AC1021 && !declaredClass &&
         DRW_UnsupportedObject::isFixedObjectShellType(oType);
-    if (oType > dwgObjType::PROXY_OBJECT && !dwgObjType::isFixedObject(oType) &&
-        !fixedEntityShell && !fixedObjectShell && oType != dwgType::WIPEOUT) {
+    if (oType > dwgObjType::PROXY_OBJECT &&
+        (declaredClass || (!dwgObjType::isFixedObject(oType) &&
+                           !fixedEntityShell && !fixedObjectShell &&
+                           oType != dwgType::WIPEOUT))) {
       auto it = classesmap.find(oType);
       if (it == classesmap.end()) { // preserve unknown custom objects
         if (expectedBlockEntityOwner == DRW::NoHandle &&
@@ -10310,10 +10366,15 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
       }
     }
 
+    // A declared class the reader has no fixed type for keeps its ordinal,
+    // which must not be taken for a fixed type of the same number.
+    const bool unmappedClass =
+        resolvedClass != nullptr && resolvedClass->dwgType == 0;
     // Fixed OBJECTS records are not entity candidates. Defer them before the
     // entity owner probe and before dispatch, including fixed codes above the
     // custom-class range such as BLOCKREPRESENTATION.
-    if (dwgObjType::isFixedObject(oType) || fixedObjectShell) {
+    if ((dwgObjType::isFixedObject(oType) && !unmappedClass) ||
+        fixedObjectShell) {
       obj.type = oType;
       if (!deferObject(obj))
         return false;
@@ -10599,8 +10660,10 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
         output.appendValue(raw, &DRW_Interface::addUnsupportedObject);
       }
     }
+    // An unmapped class goes to the default (class name) dispatch, whatever
+    // fixed type its ordinal happens to equal.
     if (!fixedEntityShell)
-      switch (oType) {
+      switch (unmappedClass ? kUnmappedClassDispatch : oType) {
       case dwgType::TEXT: {
         DRW_Text e;
         if (entryParse(e, buff, bs, ret)) {
@@ -10698,6 +10761,8 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
         }
         // A SEQEND has no standalone entity meaning. The owning INSERT
         // or POLYLINE must stage it from a bounded source frame.
+        if (version < DRW::AC1018)
+          (void)countLegacyChildOrphan(obj, buff, bs, true, offsetSpace);
         ret = false;
         break;
       }
@@ -10762,6 +10827,10 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
       case dwgType::VERTEX_PFACE_FACE: {
         DRW_Vertex vertex;
         if (m_activeEntityFrameLease == nullptr || version < DRW::AC1018) {
+          // Pre-2004 POLYLINEs claim their vertices before this sweep: one
+          // read here was left over, often by an owner that is gone.
+          if (version < DRW::AC1018)
+            (void)countLegacyChildOrphan(obj, buff, bs, false, offsetSpace);
           ret = false;
           break;
         }
@@ -11677,7 +11746,8 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
     if (frameFailure)
       *frameFailure = true;
     recordEntityFailure(obj,
-                        obj.type > std::numeric_limits<std::int16_t>::max()
+                        obj.type > static_cast<std::uint32_t>(
+                                       std::numeric_limits<std::int16_t>::max())
                             ? -1
                             : static_cast<std::int16_t>(obj.type),
                         m_currentEntityFailurePhase ==
@@ -11737,7 +11807,12 @@ bool dwgReader::readDwgObjects(DRW_Interface &intfa, dwgBuffer *dbuf,
       read = false;
     }
     if (!read) {
-      ++failures;
+      if (m_objectFrameUnclaimed) {
+        if (m_unclaimedObjectFrames != std::numeric_limits<std::uint64_t>::max())
+          ++m_unclaimedObjectFrames;
+      } else {
+        ++failures;
+      }
       if (lease.hasCoverage &&
           !markDwgFrameOutcome(lease.source, DRW_DwgFrameDisposition::Failed)) {
         structuralFailure = true;
@@ -11867,6 +11942,27 @@ bool dwgReader::publishDeferredRawObjects(
   return true;
 }
 
+namespace {
+// Fixed types of the table records (ODA: LAYER 51 ... VP_ENT_HDR 71).
+bool isTableRecordType(std::int16_t type) noexcept {
+  switch (type) {
+  case 49: // BLOCK_HEADER
+  case 51: // LAYER
+  case 53: // STYLE
+  case 57: // LTYPE
+  case 61: // VIEW
+  case 63: // UCS
+  case 65: // VPORT
+  case 67: // APPID
+  case 69: // DIMSTYLE
+  case 71: // VP_ENT_HDR
+    return true;
+  default:
+    return false;
+  }
+}
+} // namespace
+
 /**
  * Reads a dwg drawing object (dwg object object) given its offset in the file
  */
@@ -11879,6 +11975,7 @@ bool dwgReader::readDwgObject(dwgBuffer *dbuf, objHandle &obj,
       *frameFailure = true;
     return false;
   };
+  m_objectFrameUnclaimed = false;
   if (frameFailure)
     *frameFailure = false;
 
@@ -11906,6 +12003,37 @@ bool dwgReader::readDwgObject(dwgBuffer *dbuf, objHandle &obj,
       // A BLOCK or ENDBLK frame that no block record claimed is left over
       // from an erased block record (common in AutoCAD files). It holds no
       // geometry: skip it like any other object that cannot be read.
+      // It belongs to nothing when its block record is gone, or when the
+      // record names another BLOCK/ENDBLK (an older definition of the
+      // block, e.g. of a regenerated dimension). A record that names this
+      // very frame did not get its definition: that stays a failure.
+      {
+        auto &body = frame.body();
+        dwgBuffer probeBuffer(body.data(), body.size(), &decoder);
+        ProxyHostEntity probe;
+        std::uint32_t owner = DRW::NoHandle;
+        bool ownerKnown = false;
+        if (probe.parseDwg(version, &probeBuffer, frame.bodyBitSize())) {
+          if (version > DRW::AC1018) {
+            ownerKnown = probe.parseDwgEntHandle(version, &probeBuffer) &&
+                         probeBuffer.isGood();
+            owner = probe.parentHandle;
+          } else {
+            dwgBuffer handleBuffer(body.data(), body.size(), &decoder);
+            ownerKnown = probe.readLegacyOwnerHandle(handleBuffer, owner);
+          }
+        }
+        if (ownerKnown) {
+          const auto record = blockRecordmap.find(owner);
+          if (m_dwgSourceFrameIndexes.find(owner) ==
+              m_dwgSourceFrameIndexes.end())
+            m_objectFrameUnclaimed = true;
+          else if (record != blockRecordmap.end() && record->second &&
+                   record->second->block != obj.handle &&
+                   record->second->endBlock != obj.handle)
+            m_objectFrameUnclaimed = true;
+        }
+      }
       DRW_DBG(" Warning: readDwgObject, block delimiter without block record\n");
       return false;
     }
@@ -11913,6 +12041,8 @@ bool dwgReader::readDwgObject(dwgBuffer *dbuf, objHandle &obj,
       // Frames that no earlier phase claimed, e.g. APPID or LAYER records
       // that their table control no longer lists (erased): skip them like
       // any other object that cannot be read.
+      if (isTableRecordType(classification.resolvedType))
+        m_objectFrameUnclaimed = true;
       DRW_DBG(" Warning: readDwgObject, unclaimed frame routed as entity\n");
       return false;
     }
@@ -12065,7 +12195,11 @@ bool dwgReader::readDwgObject(dwgBuffer *dbuf, objHandle &obj,
       if (ret)
         intfa.addUnsupportedObject(makeRawObject(oType, resolvedClass, false));
     } else
-      switch (oType) {
+      // An unmapped class goes to the default (class name) dispatch, whatever
+      // fixed type its ordinal happens to equal.
+      switch (resolvedClass != nullptr && resolvedClass->dwgType == 0
+                  ? kUnmappedClassDispatch
+                  : oType) {
       case dwgObjType::DICTIONARY: {
         DRW_Dictionary e;
         ret = parseTableEntry(e);
@@ -12283,6 +12417,18 @@ bool dwgReader::readDwgObject(dwgBuffer *dbuf, objHandle &obj,
           auto cit = classesmap.find(oType);
           if (cit != classesmap.end() && cit->second) {
             const std::string &rn = cit->second->recName;
+            // R14 and R2000 files declare the placeholder as a class
+            // instead of using its fixed type 80.
+            if (rn == "ACDBPLACEHOLDER" ||
+                cit->second->className == "AcDbPlaceHolder") {
+              DRW_AcDbPlaceholder e;
+              ret = parseTableEntry(e);
+              if (ret) {
+                intfa.addAcDbPlaceholder(e);
+                intfa.addUnsupportedObject(makeRawObject(oType, cit->second));
+              }
+              break;
+            }
             if (rn == "DBCOLOR" || rn == "ACDBCOLOR" ||
                 cit->second->className == "AcDbColor") {
               DRW_DbColor e;
