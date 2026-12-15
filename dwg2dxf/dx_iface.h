@@ -17,6 +17,9 @@
 #include "libdxfrw.h"
 #include "dx_data.h"
 
+#include <cctype>
+#include <string>
+
 class dx_iface : public DRW_Interface {
 public:
     dx_iface(){dxfW = NULL;}
@@ -24,6 +27,22 @@ public:
     bool fileImport(const std::wstring& fileI, dx_data *fData);
     bool fileExport(const std::wstring& file, DRW::Version v, bool binary, dx_data *fData);
     void writeEntity(DRW_Entity* e);
+
+private:
+    enum SpaceBlock { NoSpace, ModelSpaceBlock, PaperSpaceBlock };
+    /** The model and first paper space blocks, as R13+ and R12 name them.
+     *  dxfRW writes both blocks and their records itself. */
+    static SpaceBlock spaceOf(const std::string& name){
+        std::string key(name);
+        for (std::string::iterator c = key.begin(); c != key.end(); ++c)
+            *c = static_cast<char>(std::toupper(static_cast<unsigned char>(*c)));
+        if (key == "*MODEL_SPACE" || key == "$MODEL_SPACE")
+            return ModelSpaceBlock;
+        if (key == "*PAPER_SPACE" || key == "$PAPER_SPACE")
+            return PaperSpaceBlock;
+        return NoSpace;
+    }
+public:
 
 //reimplement virtual DRW_Interface functions
 
@@ -184,6 +203,8 @@ public:
         //write each block
         for (std::list<dx_ifaceBlock*>::iterator it=cData->blocks.begin(); it != cData->blocks.end(); ++it){
             dx_ifaceBlock* bk = *it;
+            if (spaceOf(bk->name) != NoSpace)
+                continue; // its entities go to the ENTITIES section
             dxfW->writeBlock(bk);
             //and write each entity in block
             for (std::list<DRW_Entity*>::const_iterator it=bk->ent.begin(); it!=bk->ent.end(); ++it)
@@ -193,12 +214,26 @@ public:
     //only send the name, needed by the reader to prepare handles of blocks & blockRecords
     virtual void writeBlockRecords(){
         for (std::list<dx_ifaceBlock*>::iterator it=cData->blocks.begin(); it != cData->blocks.end(); ++it)
-            dxfW->writeBlockRecord((*it)->name);
+            if (spaceOf((*it)->name) == NoSpace)
+                dxfW->writeBlockRecord((*it)->name);
     }
     //write entities of model space and first paper_space
     virtual void writeEntities(){
         for (std::list<DRW_Entity*>::const_iterator it=cData->mBlock->ent.begin(); it!=cData->mBlock->ent.end(); ++it)
             writeEntity(*it);
+        // A DXF file may keep entities in its *Model_Space or *Paper_Space
+        // block, which dxfRW writes empty: write them here, in their space.
+        for (std::list<dx_ifaceBlock*>::iterator bit=cData->blocks.begin(); bit != cData->blocks.end(); ++bit){
+            const SpaceBlock space = spaceOf((*bit)->name);
+            if (space == NoSpace)
+                continue;
+            for (std::list<DRW_Entity*>::const_iterator it=(*bit)->ent.begin(); it!=(*bit)->ent.end(); ++it){
+                const DRW::Space oldSpace = (*it)->space;
+                (*it)->space = space == PaperSpaceBlock ? DRW::PaperSpace : DRW::ModelSpace;
+                writeEntity(*it);
+                (*it)->space = oldSpace;
+            }
+        }
     }
     virtual void writeLTypes(){
         for (std::list<DRW_LType>::iterator it=cData->lineTypes.begin(); it != cData->lineTypes.end(); ++it)

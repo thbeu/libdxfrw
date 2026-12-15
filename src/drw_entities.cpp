@@ -1108,7 +1108,11 @@ bool readBoundedHatchGradient(dwgBuffer& body, dwgBuffer *stringBuffer,
             || !std::isfinite(stop.value))
             return false;
         stop.aciColor = aciColor;
-        stop.rgb = rgb;
+        // The DWG value is a color method byte (0xC2 true color, 0xC3 ACI)
+        // over the 24-bit RGB that DXF group 421 holds.
+        const std::uint32_t rawRgb = static_cast<std::uint32_t>(rgb);
+        stop.colorMethod = static_cast<std::uint8_t>(rawRgb >> 24);
+        stop.rgb = static_cast<int>(rawRgb & 0xFFFFFFu);
         parsedColors.push_back(std::move(stop));
     }
 
@@ -15201,7 +15205,10 @@ void DRW_Hatch::encodeDwgGradientData(DRW::Version version, dwgBufferW *buf,
     for (const GradientStop& stop : gradColors) {
         buf->putBitDouble(stop.value);
         buf->putBitShort(static_cast<std::uint16_t>(stop.aciColor));
-        buf->putBitLong(static_cast<std::uint32_t>(stop.rgb));
+        const std::uint32_t rgb24 = stop.rgb >= 0
+            ? static_cast<std::uint32_t>(stop.rgb) & 0xFFFFFFu : 0u;
+        buf->putBitLong((static_cast<std::uint32_t>(stop.colorMethod) << 24)
+                        | rgb24);
         buf->putRawChar8(0);
     }
     sb->putVariableText(version, gradName);
