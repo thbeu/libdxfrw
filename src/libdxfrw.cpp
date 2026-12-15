@@ -2063,7 +2063,11 @@ bool dxfRW::writeEntity(DRW_Entity *ent, bool captureSourceHandle,
         }
         writer->writeString(330, toHexStr(ownerHandle));
     }
-    const std::vector<std::uint32_t> reactors = resolveReferences(ent->reactorHandles);
+    // Reactors (330) and the extension dictionary (360) are R13+: R12 has no
+    // such groups, and its binary form cannot even encode their codes.
+    const std::vector<std::uint32_t> reactors = version > DRW::AC1009
+        ? resolveReferences(ent->reactorHandles)
+        : std::vector<std::uint32_t>();
     if (!reactors.empty() && !hasReactorsAppGroup) {
         writer->writeString(102, "{ACAD_REACTORS");
         for (const std::uint32_t reactor : reactors) {
@@ -2071,7 +2075,8 @@ bool dxfRW::writeEntity(DRW_Entity *ent, bool captureSourceHandle,
         }
         writer->writeString(102, "}");
     }
-    const std::uint32_t xDictHandle = resolveReference(ent->xDictHandle);
+    const std::uint32_t xDictHandle = version > DRW::AC1009
+        ? resolveReference(ent->xDictHandle) : 0;
     if (xDictHandle != 0 && !hasXDictionaryAppGroup) {
         writer->writeString(102, "{ACAD_XDICTIONARY");
         writer->writeString(360, toHexStr(xDictHandle));
