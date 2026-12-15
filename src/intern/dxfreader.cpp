@@ -360,6 +360,17 @@ void dxfHandleSet::grow() {
 }
 
 bool dxfReader::readRec(int *codeData) {
+    // Repeats only after skipping an invalid number (see setDropInvalidNumbers).
+    bool droppedValue = false;
+    do {
+        droppedValue = false;
+        if (readRecord(codeData, droppedValue))
+            return true;
+    } while (droppedValue);
+    return false;
+}
+
+bool dxfReader::readRecord(int *codeData, bool &droppedValue) {
 //    std::string text;
     int code;
 
@@ -405,22 +416,36 @@ bool dxfReader::readRec(int *codeData) {
     ++m_recordCount;
 
     bool valueOk = true;
+    bool numeric = true;
     switch (dxfValueKindForCode(code)) {
-    case DxfValueKind::Str:    valueOk = readString(); break;
+    case DxfValueKind::Str:    valueOk = readString(); numeric = false; break;
     case DxfValueKind::Dbl:    valueOk = readDouble(); break;
     case DxfValueKind::I16:    valueOk = readInt16();  break;
     case DxfValueKind::I32:    valueOk = readInt32();  break;
     case DxfValueKind::I64:    valueOk = readInt64();  break;
     case DxfValueKind::Bln:    valueOk = readBool();   break;
-    case DxfValueKind::Bin:    valueOk = readBinary(); break;
+    case DxfValueKind::Bin:    valueOk = readBinary(); numeric = false; break;
     case DxfValueKind::Unknown:
         if (skip) {
             //skip safely this dxf entry ( ok for ascii dxf)
             valueOk = readString();
+            numeric = false;
             break;
         }
         //break in binary files because the conduct is unpredictable
         invalidateRecord();
+        return false;
+    }
+
+    // The value was read to its end but is no number: go on with the next
+    // record where that is allowed.
+    if (!valueOk && numeric && !m_input.failed()
+        && (m_dropInvalidNumbers || (code >= 1010 && code <= 1071))) {
+        DRW_DBG("dxfReader::readRec: skipping invalid number, code ");
+        DRW_DBG(code); DRW_DBG("\n");
+        ++m_droppedInvalidNumbers;
+        invalidateRecord();
+        droppedValue = true;
         return false;
     }
 

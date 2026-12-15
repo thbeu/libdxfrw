@@ -426,6 +426,28 @@ private:
     bool m_previous;
 };
 
+// Where no entity geometry is read (header, tables, BLOCK headers), a number
+// that does not parse is skipped instead of failing the read: QGIS writes NaN
+// as "nan.0" for block base points, some exporters use decimal commas.
+class DxfDropInvalidNumbersScope final {
+public:
+    explicit DxfDropInvalidNumbersScope(dxfReader& reader)
+        : m_reader(reader), m_previous(reader.dropsInvalidNumbers()) {
+        m_reader.setDropInvalidNumbers(true);
+    }
+
+    ~DxfDropInvalidNumbersScope() {
+        m_reader.setDropInvalidNumbers(m_previous);
+    }
+
+    DxfDropInvalidNumbersScope(const DxfDropInvalidNumbersScope&) = delete;
+    DxfDropInvalidNumbersScope& operator=(const DxfDropInvalidNumbersScope&) = delete;
+
+private:
+    dxfReader& m_reader;
+    bool m_previous;
+};
+
 bool dxfKeywordEquals(const std::string& value, const char* keyword) {
     if (keyword == nullptr || value.size() != std::strlen(keyword))
         return false;
@@ -8272,6 +8294,7 @@ bool dxfRW::processRawDxfSection(const std::string& sectionName) {
 
 bool dxfRW::processHeader() {
     DRW_DBG("dxfRW::processHeader\n");
+    DxfDropInvalidNumbersScope dropInvalidNumbers(*reader);
     int code;
     std::string sectionstr;
     while (reader->readRec(&code)) {
@@ -8434,6 +8457,7 @@ bool dxfRW::processClasses() {
 
 bool dxfRW::processTables() {
     DRW_DBG("dxfRW::processTables\n");
+    DxfDropInvalidNumbersScope dropInvalidNumbers(*reader);
     int code;
     std::string sectionstr;
     bool more = true;
@@ -8805,6 +8829,10 @@ bool dxfRW::processDimStyle() {
     std::vector<DRW_Dimstyle> pendingDimStyles;
     std::set<std::uint32_t> seenHandles;
     const auto publishDimStyle = [&]() -> bool {
+        // No dimension can name a DIMSTYLE without a name: it is dropped.
+        // Such records occur in real R12 and AC1015 drawings.
+        if (dimSty.name.empty())
+            return true;
         if (!dxfTableEntryComplete(dimSty, reader->getSourceVersion()))
             return false;
         if (dimSty.handle != DRW::NoHandle
@@ -9332,8 +9360,13 @@ bool dxfRW::processBlock() {
         }
         return false;
     };
+    // The BLOCK record's own groups, not the entities that follow it.
+    const auto readBlockHeaderRec = [this](int *blockCode) {
+        DxfDropInvalidNumbersScope dropInvalidNumbers(*reader);
+        return reader->readRec(blockCode);
+    };
 
-    while (reader->readRec(&code)) {
+    while (readBlockHeaderRec(&code)) {
         DRW_DBG(code); DRW_DBG("\n");
         if (0 == code) {
             const DxfEntityBoundary boundary = setEntityBoundary(code);

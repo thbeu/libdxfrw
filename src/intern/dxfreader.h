@@ -149,6 +149,21 @@ public:
     void setAllowDimstyleNames(bool allow) {
         m_allowDimstyleNames = allow;
     }
+    // Header variables, table records and BLOCK headers hold no entity
+    // geometry. While this is on, readRec() skips a numeric value that does
+    // not parse, such as NaN written as "nan.0" or "-1.#QNAN0" or a number
+    // with a decimal comma, together with its group code, instead of failing.
+    // Extended data numbers (codes 1010-1071) are always skipped that way.
+    void setDropInvalidNumbers(bool drop) {
+        m_dropInvalidNumbers = drop;
+    }
+    bool dropsInvalidNumbers() const {
+        return m_dropInvalidNumbers;
+    }
+    //! Number of numeric values readRec() skipped as invalid.
+    std::uint64_t droppedInvalidNumbers() const {
+        return m_droppedInvalidNumbers;
+    }
     std::string toUtf8String(std::string t) {return decoder.toUtf8(t);}
     std::string getUtf8String() {return decoder.toUtf8(strData);}
     double getDouble() {return doubleData;}
@@ -175,6 +190,8 @@ public:
     }
 
 protected:
+    //! One readRec() step; sets droppedValue when it skipped an invalid number.
+    bool readRecord(int *codeData, bool &droppedValue);
     virtual bool readCode(int *code) = 0; //return true if successful (not EOF)
     virtual bool readString(std::string *text) = 0;
     virtual bool readString() = 0;
@@ -201,6 +218,8 @@ private:
     bool m_bIgnoreComments {false};
     bool m_allowWideHandleLexemes {false};
     bool m_allowDimstyleNames {false};
+    bool m_dropInvalidNumbers {false};
+    std::uint64_t m_droppedInvalidNumbers {0};
     dxfHandleSet m_selfHandles;
     std::uint64_t m_currentSelfHandle {0};
     bool m_currentSelfHandleRegistered {false};
