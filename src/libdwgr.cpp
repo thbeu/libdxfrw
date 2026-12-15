@@ -3269,6 +3269,13 @@ DRW::Version dwgRW::sniffVersion(dwgBuffer *buffer) {
 
 bool dwgRW::processDwg() {
     DRW_DBG("dwgRW::processDwg() start processing dwg\n");
+    // The reader's handle key table is for this read on this thread only.
+    struct HandleKeyTableScope {
+        HandleKeyTableScope() = default;
+        HandleKeyTableScope(const HandleKeyTableScope&) = delete;
+        HandleKeyTableScope& operator=(const HandleKeyTableScope&) = delete;
+        ~HandleKeyTableScope() { dwgSetHandleKeyTable(nullptr); }
+    } handleKeyTableScope;
     bool ret = false;
     bool ret2 = false;
     bool classReadCompleted = false;
@@ -3308,6 +3315,12 @@ bool dwgRW::processDwg() {
     if (ret && !ret2) {
         error = DRW::BAD_READ_HANDLES;
         ret = ret2;
+    }
+    // The header's handles were read before the object map gave some
+    // handles keys other than their low halves: read them again.
+    if (ret && reader->hasHandleKeyTable() && !reader->readDwgHeader(hdr)) {
+        error = DRW::BAD_READ_HEADER;
+        ret = false;
     }
 
     // readDwgTables/Blocks/Entities/Objects all depend on a valid header,

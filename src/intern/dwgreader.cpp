@@ -6218,6 +6218,8 @@ dwgReader::tryCommitPendingInsert(std::uint32_t handle, DRW_Interface &intfa) {
 }
 
 dwgReader::~dwgReader() {
+  if (m_hasHandleKeys)
+    dwgSetHandleKeyTable(nullptr);
   mapCleanUp(ltypemap);
   mapCleanUp(layermap);
   mapCleanUp(blockmap);
@@ -6727,10 +6729,19 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
   // upper bound on entry count. Avoids repeated rehashing while the loop
   // below fills ObjectMap -- large DWGs have hundreds of thousands of
   // handles.
+  // The map's entries with their full 64-bit handles, in map order.
+  struct MapEntry {
+    std::uint64_t handle;
+    std::uint32_t offset;
+  };
+  std::vector<MapEntry> mapEntries;
+  std::unordered_set<std::uint64_t> mappedHandles;
   std::unordered_map<std::uint32_t, objHandle> stagedMap;
   std::unordered_set<std::uint32_t> stagedOffsets;
   std::vector<objHandle> stagedEntries;
   if (size / 2 > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+      !DRW::reserve(mapEntries, static_cast<int>(size / 2)) ||
+      !DRW::reserve(mappedHandles, static_cast<int>(size / 2)) ||
       !DRW::reserve(stagedMap, static_cast<int>(size / 2)) ||
       !DRW::reserve(stagedOffsets, static_cast<int>(size / 2)) ||
       !DRW::reserve(stagedEntries, static_cast<int>(size / 2))) {
@@ -6741,6 +6752,7 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
   std::uint64_t startPos = offset;
   bool end = false;
   bool sawDataGroup = false;
+  bool damagedGroup = false;
   std::vector<std::uint8_t> tmpByteStr;
   /* According to Open Design Specification for .dwg files Version 5.4.1
    * chapter 23.1 (page 251), section list is terminated by empty section
@@ -6769,6 +6781,12 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
       recordFailure(DwgIntegrityCheckKind::ObjectMapProgress, startPos, true, 2,
                     pageSize, true);
       DRW_DBG("object map section size out of range\n");
+      // After a damaged group, the next one cannot be found: the map ends
+      // there, its groups so far are kept.
+      if (damagedGroup && sawDataGroup) {
+        end = true;
+        break;
+      }
       return false;
     }
     if (!dbuf->setPosition(startPos)) {
@@ -6796,7 +6814,12 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
       }
       std::uint64_t lastHandle = 0;
       std::int64_t lastLoc = 0;
-      // read data
+      // read data. An entry that cannot be right (no progress, a handle
+      // beyond 64 bits, a location outside the file) ends the group: the
+      // deltas after it are garbage too. Its failure is recorded, and the
+      // entries before it and the next groups (which restart from 0) are
+      // kept. A handle or location listed again is skipped: the first entry
+      // counts.
       while (buff.getPosition() < pageSize) {
         if (!pollCancel())
           return false;
@@ -6810,10 +6833,6 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
             (locationDelta > 0 &&
              lastLoc >
                  std::numeric_limits<std::int64_t>::max() - locationDelta);
-        // Handles are 64 bits wide in the format, and some writers use the
-        // upper bits (e.g. 0x7B29B9BCCA5416D5). Objects and handle references
-        // are keyed by the low 32 bits throughout (dwgHandle::ref), so the map
-        // is too; a collision of two low halves is rejected below.
         if (!buff.isGood() || buff.getPosition() <= prevPos ||
             encodedHandleDelta == 0 ||
             lastHandle > std::numeric_limits<std::uint64_t>::max() -
@@ -6821,7 +6840,7 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
             locationOverflow) {
           recordFailure(DwgIntegrityCheckKind::ObjectMapProgress,
                         startPos + prevPos, true);
-          return false;
+          break;
         }
         lastHandle += encodedHandleDelta;
         lastLoc += locationDelta;
@@ -6833,36 +6852,31 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
         if (!buff.isGood() || buff.getPosition() <= prevPos) {
           recordFailure(DwgIntegrityCheckKind::ObjectMapProgress,
                         startPos + prevPos, true);
-          return false;
+          break;
         }
-        if (static_cast<std::uint32_t>(lastHandle) == 0 || lastLoc < 0 ||
+        if (lastLoc < 0 ||
             lastLoc > std::numeric_limits<std::uint32_t>::max() ||
             (locationLimit != std::numeric_limits<std::uint64_t>::max() &&
              static_cast<std::uint64_t>(lastLoc) >= locationLimit)) {
           recordFailure(DwgIntegrityCheckKind::ObjectMapProgress,
                         startPos + prevPos, true);
-          return false;
+          break;
         }
-        const auto handleKey = static_cast<std::uint32_t>(lastHandle);
-        if (ObjectMap.find(handleKey) != ObjectMap.end() ||
-            stagedMap.find(handleKey) != stagedMap.end()) {
+        if (!mappedHandles.insert(lastHandle).second) {
           recordFailure(DwgIntegrityCheckKind::ObjectMapProgress,
-                        startPos + prevPos, true, 0, handleKey, true);
+                        startPos + prevPos, true, 0,
+                        static_cast<std::uint32_t>(lastHandle), true);
           DRW_DBG("duplicate object-map handle\n");
-          return false;
+          continue;
         }
         const auto objectOffset = static_cast<std::uint32_t>(lastLoc);
         if (!stagedOffsets.insert(objectOffset).second) {
           recordFailure(DwgIntegrityCheckKind::ObjectMapDuplicateOffset,
                         startPos + prevPos, true, 0, objectOffset, true);
           DRW_DBG("duplicate object-map offset\n");
-          return false;
+          continue;
         }
-        const objHandle entry(0, handleKey, objectOffset,
-                              static_cast<std::uint64_t>(stagedEntries.size()),
-                              frameOffsetSpace(offsetSpace));
-        stagedMap.emplace(handleKey, entry);
-        stagedEntries.push_back(entry);
+        mapEntries.push_back({lastHandle, objectOffset});
       }
     } else {
       end = true;
@@ -6881,12 +6895,109 @@ bool dwgReader::readDwgHandles(dwgBuffer *dbuf, std::uint64_t offset,
       recordFailure(DwgIntegrityCheckKind::ObjectMapProgress, startPos, true);
       return false;
     }
+    // A group whose CRC does not match is damaged: its entries that pass
+    // the checks above are kept all the same (each object has a CRC of its
+    // own), like AutoCAD's recovery does, instead of failing the drawing.
     if (crcCalc != crcRead) {
       recordFailure(DwgIntegrityCheckKind::ObjectMapCrc, startPos, true,
                     crcRead, crcCalc, true);
-      return false;
+      damagedGroup = true;
     }
     startPos = dbuf->getPosition();
+  }
+
+  // Handles are 64 bits wide in the format. Objects and handle references
+  // are keyed by 32 bits throughout (dwgHandle::ref): a handle's low half, as
+  // long as the low halves differ. Some writers use the upper bits (e.g.
+  // 0x7B29B9BCCA5416D5), and that is fine. Files also hold objects whose
+  // handles differ only in their upper halves: the table objects at
+  // 0x60EF000000000000 and up, the entities at 0 and up, say. Then the
+  // handles of the most frequent upper half keep their low half as key, and
+  // the others get the keys above the largest of those (dwgHandleKey). Key 0
+  // is no handle: an upper half with a handle whose low half is 0 is not
+  // keyed by low halves.
+  m_handleKeys = DwgHandleKeyTable{};
+  m_hasHandleKeys = false;
+  {
+    std::unordered_map<std::uint32_t, std::size_t> upperHalves;
+    std::unordered_set<std::uint32_t> zeroLowHalf; // upper halves with one
+    std::unordered_set<std::uint32_t> lowHalves;
+    bool lowHalvesCollide = false;
+    for (const MapEntry &entry : mapEntries) {
+      const auto upper = static_cast<std::uint32_t>(entry.handle >> 32);
+      ++upperHalves[upper];
+      const auto low = static_cast<std::uint32_t>(entry.handle);
+      if (low == 0)
+        zeroLowHalf.insert(upper);
+      if (low == 0 || ObjectMap.count(low) != 0 || !lowHalves.insert(low).second)
+        lowHalvesCollide = true;
+    }
+    if (lowHalvesCollide && ObjectMap.empty()) {
+      // An upper half no handle has, if none can be keyed by low halves
+      std::uint32_t keyedUpper = 0;
+      while (upperHalves.count(keyedUpper) != 0 &&
+             keyedUpper != std::numeric_limits<std::uint32_t>::max())
+        ++keyedUpper;
+      std::size_t keyedCount = 0;
+      for (const auto &upper : upperHalves) {
+        if (zeroLowHalf.count(upper.first) != 0)
+          continue;
+        if (upper.second > keyedCount ||
+            (upper.second == keyedCount && upper.first < keyedUpper)) {
+          keyedUpper = upper.first;
+          keyedCount = upper.second;
+        }
+      }
+      std::uint64_t nextKey = 1;
+      for (const MapEntry &entry : mapEntries) {
+        if (static_cast<std::uint32_t>(entry.handle >> 32) == keyedUpper)
+          nextKey = std::max<std::uint64_t>(
+              nextKey, static_cast<std::uint64_t>(
+                           static_cast<std::uint32_t>(entry.handle)) + 1);
+      }
+      DwgHandleKeyTable table;
+      table.keyedUpperHalf = keyedUpper;
+      bool keysLeft = true;
+      for (const MapEntry &entry : mapEntries) {
+        if (static_cast<std::uint32_t>(entry.handle >> 32) == keyedUpper)
+          continue;
+        if (nextKey > std::numeric_limits<std::uint32_t>::max()) {
+          keysLeft = false;
+          break;
+        }
+        const auto key = static_cast<std::uint32_t>(nextKey++);
+        table.keys.emplace(entry.handle, key);
+        table.handles.emplace(key, entry.handle);
+      }
+      if (keysLeft) {
+        m_handleKeys = std::move(table);
+        m_hasHandleKeys = true;
+        dwgSetHandleKeyTable(&m_handleKeys);
+        DRW_DBG("object map: handles keyed by table, upper half ");
+        DRW_DBGH(keyedUpper);
+        DRW_DBG(" by their low half\n");
+      }
+    }
+  }
+  for (const MapEntry &mapEntry : mapEntries) {
+    const auto handleKey = m_hasHandleKeys
+        ? dwgHandleKey(mapEntry.handle)
+        : static_cast<std::uint32_t>(mapEntry.handle);
+    if (handleKey == 0) {
+      recordFailure(DwgIntegrityCheckKind::ObjectMapProgress, startPos, true);
+      continue;
+    }
+    if (ObjectMap.find(handleKey) != ObjectMap.end() ||
+        stagedMap.find(handleKey) != stagedMap.end()) {
+      recordFailure(DwgIntegrityCheckKind::ObjectMapProgress, startPos, true,
+                    0, handleKey, true);
+      continue;
+    }
+    const objHandle entry(0, handleKey, mapEntry.offset,
+                          static_cast<std::uint64_t>(stagedEntries.size()),
+                          frameOffsetSpace(offsetSpace));
+    stagedMap.emplace(handleKey, entry);
+    stagedEntries.push_back(entry);
   }
 
   if (!end || !sawDataGroup || stagedMap.empty() || !dbuf->isGood()) {
@@ -8715,30 +8826,31 @@ bool dwgReader::walkBlockRecordEntities(DRW_Block_Record *bkr, dwgBuffer *dbuf,
   if (outcome != nullptr)
     *outcome = DwgBlockWalkOutcome::Structural;
   objHandle oc;
-  // Sorts out the entity read that just ended. A failed compound read is a
-  // contained rejection only when it failed because of an ownership conflict
-  // and for nothing else: the aggregate that rejected its group for a child
-  // that names a foreign owner counted the conflict, and a child rejected on
-  // its own because the owner it names does not declare it is recorded as
-  // disowned. A read that succeeded but disposed of a staged child for that
-  // reason (the child arrived before the owner it names) is a contained
-  // rejection too, though nothing about the read itself failed. Any other
-  // failure of the read stays structural, whatever else was counted meanwhile.
+  // Sorts out the entity read that just ended. A failed read whose frame and
+  // own handle are sound is a contained rejection: the entity (or the
+  // INSERT/POLYLINE group it heads) names an owner that does not hold it,
+  // or the group was rejected by its aggregate stager (an ownership conflict,
+  // a child that names a foreign owner, a broken ATTRIB or VERTEX chain).
+  // It is skipped and the walk goes on; in a corpus of 36000 drawings, R13 to
+  // R2000 files with one such entity otherwise failed as a whole. A read that
+  // succeeded but disposed of a staged child that names another owner (the
+  // child arrived before that owner) is a contained rejection too, and so is
+  // an entity whose frame cannot be read (a damaged object map points past
+  // it; the legacy chain ends there, as its next link is unknown). An entity
+  // whose handle is not the one the map gives stays structural.
   const auto classifyRead = [this, &ret, &groupRejected](
-                                std::uint64_t conflictsBefore,
                                 std::size_t disownedBefore,
-                                std::uint32_t handle, bool read,
+                                [[maybe_unused]] std::uint32_t handle,
+                                bool read,
                                 bool frameFailure) {
     const bool identityFailure =
         parsedEntityHandleMismatch || parsedEntityOwnerMismatch;
-    const bool ownerConflict =
-        m_groupOwnerConflicts != conflictsBefore || isDisownedChild(handle);
-    const bool containedGroup = identityFailure && ownerConflict &&
-                                !frameFailure && !parsedEntityHandleMismatch;
+    const bool containedGroup =
+        (identityFailure || frameFailure) && !parsedEntityHandleMismatch;
     const bool disposedChild =
         read && !identityFailure && m_disownedChildHandles.size() != disownedBefore;
     groupRejected = groupRejected || containedGroup || disposedChild;
-    ret = !frameFailure && (!identityFailure || containedGroup) && ret;
+    ret = ((!identityFailure && !frameFailure) || containedGroup) && ret;
   };
   const std::uint32_t previousOwner = expectedBlockEntityOwner;
   const std::uint32_t previousRawOwner = rawBlockEntityOwner;
@@ -8873,9 +8985,12 @@ bool dwgReader::walkBlockRecordEntities(DRW_Block_Record *bkr, dwgBuffer *dbuf,
         }
         if (!visitedHandles.insert(nextH).second) {
           // R13-R2000 stores ownership as a next_entity chain.  A
-          // corrupt cycle must not hang the reader indefinitely.
+          // corrupt cycle must not hang the reader indefinitely. Like a
+          // missing entity below, it ends the chain without failing the
+          // section: the remaining entities are recovered by the
+          // readDwgEntities sweep (files with an entity whose next link
+          // points back exist).
           DRW_DBG("\nWARNING: Cyclic entity chain in block\n");
-          ret = false;
           ++m_entityParseFailures;
           break;
         }
@@ -8907,7 +9022,6 @@ bool dwgReader::walkBlockRecordEntities(DRW_Block_Record *bkr, dwgBuffer *dbuf,
         }
         bool frameFailure = false;
         bool read = false;
-        const std::uint64_t conflictsBefore = m_groupOwnerConflicts;
         const std::size_t disownedBefore = m_disownedChildHandles.size();
         DwgFrameClassification classification;
         if (requiresLegacyCompoundHandling(dbuf, mit->second,
@@ -8939,7 +9053,7 @@ bool dwgReader::walkBlockRecordEntities(DRW_Block_Record *bkr, dwgBuffer *dbuf,
         if (!read) {
           ++m_entityParseFailures;
         }
-        classifyRead(conflictsBefore, disownedBefore, oc.handle, read,
+        classifyRead(disownedBefore, oc.handle, read,
                      frameFailure);
         if (nextH == bkr->lastEH)
           nextH = 0; // redundant, but prevent read errors
@@ -8985,7 +9099,6 @@ bool dwgReader::walkBlockRecordEntities(DRW_Block_Record *bkr, dwgBuffer *dbuf,
         }
         bool frameFailure = false;
         bool read = false;
-        const std::uint64_t conflictsBefore = m_groupOwnerConflicts;
         const std::size_t disownedBefore = m_disownedChildHandles.size();
         DwgFrameClassification classification;
         if (requiresLegacyCompoundHandling(dbuf, mit->second,
@@ -9028,7 +9141,7 @@ bool dwgReader::walkBlockRecordEntities(DRW_Block_Record *bkr, dwgBuffer *dbuf,
                             DwgEntityFailurePhase::TypedBody);
           ++m_entityParseFailures;
         }
-        classifyRead(conflictsBefore, disownedBefore, oc.handle, read,
+        classifyRead(disownedBefore, oc.handle, read,
                      frameFailure);
       }
     }

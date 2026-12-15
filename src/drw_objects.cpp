@@ -4298,9 +4298,13 @@ bool DRW_Textstyle::parseCode(int code, const std::unique_ptr<dxfReader>& reader
     case 42:
         lastHeight = reader->getDouble();
         break;
-    case 71:
-        genFlag = reader->getInt32();
+    case 71: {
+        // Only 2 (backward) and 4 (upside down) are defined; some writers
+        // set other bits (e.g. 0x40), which say nothing about the text.
+        const std::int32_t value = reader->getInt32();
+        genFlag = value < 0 ? value : (value & 0x06);
         break;
+    }
     case 1071:
         fontFamily = reader->getInt32();
         break;

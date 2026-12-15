@@ -684,6 +684,34 @@ std::int32_t dwgBuffer::getModularShort(){
     return 0;
 }
 
+namespace {
+thread_local const DwgHandleKeyTable* activeHandleKeyTable = nullptr;
+}
+
+void dwgSetHandleKeyTable(const DwgHandleKeyTable* table) {
+    activeHandleKeyTable = table;
+}
+
+std::uint32_t dwgHandleKey(std::uint64_t handle) {
+    const DwgHandleKeyTable* table = activeHandleKeyTable;
+    if (table == nullptr)
+        return static_cast<std::uint32_t>(handle);
+    if (static_cast<std::uint32_t>(handle >> 32) == table->keyedUpperHalf)
+        return static_cast<std::uint32_t>(handle);
+    const auto it = table->keys.find(handle);
+    return it != table->keys.end() ? it->second : 0;
+}
+
+std::uint64_t dwgKeyHandle(std::uint32_t key) {
+    const DwgHandleKeyTable* table = activeHandleKeyTable;
+    if (table == nullptr)
+        return key;
+    const auto it = table->handles.find(key);
+    if (it != table->handles.end())
+        return it->second;
+    return (static_cast<std::uint64_t>(table->keyedUpperHalf) << 32) | key;
+}
+
 dwgHandle dwgBuffer::getHandle(){ //H
     dwgHandle hl;
     if (!isGood())
@@ -706,18 +734,22 @@ dwgHandle dwgBuffer::getHandle(){ //H
             return hl;
         hl.ref64 = (hl.ref64 << 8) | byte;
     }
-    hl.ref = static_cast<std::uint32_t>(hl.ref64);
+    hl.ref = dwgHandleKey(hl.ref64);
     return hl;
 }
 
-dwgHandle dwgBuffer::getOffsetHandle(std::uint64_t href){ //H
+dwgHandle dwgBuffer::getOffsetHandle(std::uint64_t hrefKey){ //H
     dwgHandle hl = getHandle();
     if (!isGood())
         return hl;
-    // href is the low 32 bits of the object's handle (dwgHandle::ref), while
-    // files with wide handles (e.g. 0x....4754E3B4) give the offset to the
-    // full 64-bit handle. The arithmetic wraps around, which keeps the low 32
-    // bits of the result exact: those are what references are resolved by.
+    // hrefKey is the key of the object's handle (dwgHandle::ref), while the
+    // offset is to its full 64-bit handle. Without a key table, the key is
+    // the low half; the arithmetic wraps around, which keeps the low 32 bits
+    // of the result exact: those are what references are resolved by.
+    const std::uint64_t href =
+        hrefKey <= std::numeric_limits<std::uint32_t>::max()
+            ? dwgKeyHandle(static_cast<std::uint32_t>(hrefKey))
+            : hrefKey;
     if (hl.code == 0x0C) {
         hl.ref64 = href - hl.ref64;
         hl.code = 7;
@@ -748,7 +780,7 @@ dwgHandle dwgBuffer::getOffsetHandle(std::uint64_t href){ //H
         // code is not one of the four documented relative forms.
         hl.code = 7;
     }
-    hl.ref = static_cast<std::uint32_t>(hl.ref64);
+    hl.ref = dwgHandleKey(hl.ref64);
     return hl;
 }
 

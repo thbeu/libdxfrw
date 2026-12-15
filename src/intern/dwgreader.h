@@ -544,6 +544,9 @@ protected:
   [[nodiscard]] virtual bool readDwgHeader(DRW_Header &hdr) = 0;
   [[nodiscard]] virtual bool readDwgClasses() = 0;
   [[nodiscard]] virtual bool readDwgHandles() = 0;
+  // True if the object map gave handles keys other than their low halves:
+  // handles read before it (the header's) must be read again.
+  bool hasHandleKeyTable() const { return m_hasHandleKeys; }
   [[nodiscard]] virtual bool readDwgTables(DRW_Header &hdr) = 0;
   [[nodiscard]] virtual bool readDwgBlocks(DRW_Interface &intfa) = 0;
   [[nodiscard]] virtual bool readDwgEntities(DRW_Interface &intfa) = 0;
@@ -1227,6 +1230,10 @@ protected:
 public:
   DwgObjectMap ObjectMap;
   DwgObjectMap objObjectMap; // stores objects deferred from ENTITIES
+  // Keys of handles that differ only in their upper halves (readDwgHandles);
+  // active on the reading thread while m_hasHandleKeys.
+  DwgHandleKeyTable m_handleKeys;
+  bool m_hasHandleKeys = false;
   DwgObjectMap remainingMap; // debug-only unconsumed records
   std::vector<DRW_UnsupportedObject> m_deferredRawObjects;
   std::vector<DRW_DwgFramePublication> m_deferredTableFramePublications;

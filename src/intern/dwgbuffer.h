@@ -17,6 +17,7 @@
 #include <sstream>
 #include <limits>
 #include <memory>
+#include <unordered_map>
 #include <variant>
 #include "../drw_base.h"
 #include "dwgutil.h"
@@ -103,6 +104,25 @@ private:
     std::uint64_t pos{0};
     bool isOk{true};
 };
+
+/// DWG handles are 64 bits wide; objects and references are keyed by 32 bits
+/// (dwgHandle::ref). A handle's key is its low half, unless the drawing being
+/// read on this thread has a key table: drawings whose handles differ only in
+/// their upper halves (two sets of objects, at 0 and at 0x60EF000000000000,
+/// say) get one, which keys the handles of one upper half by their low half
+/// and the others by keys above them.
+struct DwgHandleKeyTable {
+    std::uint32_t keyedUpperHalf = 0;
+    std::unordered_map<std::uint64_t, std::uint32_t> keys; // the other handles
+    std::unordered_map<std::uint32_t, std::uint64_t> handles; // and back
+};
+/// Sets the key table of the drawing read on this thread (nullptr: none).
+void dwgSetHandleKeyTable(const DwgHandleKeyTable* table);
+/// The key of a handle; a handle of another upper half that the table does
+/// not list gets 0 (no object).
+std::uint32_t dwgHandleKey(std::uint64_t handle);
+/// The handle of a key.
+std::uint64_t dwgKeyHandle(std::uint32_t key);
 
 class dwgBuffer {
 public:

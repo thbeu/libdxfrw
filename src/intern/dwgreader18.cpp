@@ -1761,14 +1761,15 @@ bool dwgReader18::captureRawDwgDataSections() {
             || captureSection(it->second, fallbackName, parseDataStorage);
     };
 
-    if (!capture(secEnum::PROTOTYPE, "AcDb:AcDsPrototype_1b", true))
-        return false;
-    if (!capture(secEnum::VBAPROY, "AcDb:VBAProject", false))
-        return false;
-    for (const dwgSectionInfo& section : m_unknownSections) {
-        if (!captureSection(section, nullptr, false))
-            return false;
-    }
+    // These sections (the ACIS data storage, the VBA project and sections
+    // this reader does not know) are kept only to be written back. One that
+    // cannot be decoded is left out, its page failure recorded, instead of
+    // failing the drawing: R2004+ files with a damaged VBA project or
+    // prototype page exist, and their drawing data is intact.
+    static_cast<void>(capture(secEnum::PROTOTYPE, "AcDb:AcDsPrototype_1b", true));
+    static_cast<void>(capture(secEnum::VBAPROY, "AcDb:VBAProject", false));
+    for (const dwgSectionInfo& section : m_unknownSections)
+        static_cast<void>(captureSection(section, nullptr, false));
     m_rawDwgSections = std::move(stagedRawSections);
     m_dataStorageSections = std::move(stagedDataStorageSections);
     return true;

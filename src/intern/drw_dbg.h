@@ -18,6 +18,14 @@
 #include <memory>
 #include <utility>
 #include "../drw_base.h"
+
+// Forces inlining: [[gnu::always_inline]] for GCC and Clang, __forceinline
+// for MSVC, which warns about (C5030) and ignores the GNU attribute.
+#if defined(_MSC_VER)
+#define DRW_ALWAYS_INLINE __forceinline
+#else
+#define DRW_ALWAYS_INLINE [[gnu::always_inline]]
+#endif
 //#include <iomanip>
 
 #define DRW_DBGSL(a) DRW_dbg::getInstance()->setLevel(a)
@@ -58,31 +66,29 @@ public:
     // getInstance() call and no virtual isDebugEnabled(). Debug is off by
     // default; these were the two hottest functions in a large DWG read.
     //
-    // [[gnu::always_inline]] forces these trivial wrappers to collapse to a
+    // DRW_ALWAYS_INLINE forces these trivial wrappers to collapse to a
     // single load-global+branch at every call site instead of a real `bl`;
     // measured at ~3500 DRW_DBG(...) call sites in the entity/object parse
     // hot path, the compiler was NOT inlining the string-literal overload on
     // its own (it inlines the numeric overloads fine), costing ~4% of a large
-    // DWG parse just to test a bool and return. MSVC silently ignores this
-    // attribute rather than erroring -- a missed optimization there, not a
-    // build break.
-    template<typename T> __forceinline static void dbg(T&& v) {
+    // DWG parse just to test a bool and return.
+    template<typename T> DRW_ALWAYS_INLINE static void dbg(T&& v) {
         if (s_enabled) getInstance()->print(std::forward<T>(v));
     }
-    template<typename T> __forceinline static void dbgH(T&& v) {
+    template<typename T> DRW_ALWAYS_INLINE static void dbgH(T&& v) {
         if (s_enabled) getInstance()->printH(std::forward<T>(v));
     }
-    template<typename T> __forceinline static void dbgB(T&& v) {
+    template<typename T> DRW_ALWAYS_INLINE static void dbgB(T&& v) {
         if (s_enabled) getInstance()->printB(std::forward<T>(v));
     }
     template<typename C, typename S, typename H>
-    __forceinline static void dbgHL(C&& c, S&& s, H&& h) {
+    DRW_ALWAYS_INLINE static void dbgHL(C&& c, S&& s, H&& h) {
         if (s_enabled) getInstance()->printHL(std::forward<C>(c),
                                               std::forward<S>(s),
                                               std::forward<H>(h));
     }
     template<typename X, typename Y, typename Z>
-    __forceinline static void dbgPT(X&& x, Y&& y, Z&& z) {
+    DRW_ALWAYS_INLINE static void dbgPT(X&& x, Y&& y, Z&& z) {
         if (s_enabled) getInstance()->printPT(std::forward<X>(x),
                                               std::forward<Y>(y),
                                               std::forward<Z>(z));

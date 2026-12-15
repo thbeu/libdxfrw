@@ -57,6 +57,8 @@ bool replaceR11Records(std::unordered_map<std::uint32_t, T*>& records,
 
     try {
         for (std::size_t i = 0; i < staged.size(); ++i) {
+            if (!staged[i])
+                continue; // an erased record keeps its index, but no entry
             const std::uint32_t key =
                 keyPrefix | static_cast<std::uint32_t>(i);
             const auto result = replacement.emplace(key, staged[i].get());
@@ -494,6 +496,13 @@ bool dwgReaderR11::readLTypeTable(std::uint32_t hdrPos) {
             || !fileBuf->setPosition(offset))
             return false;
         const std::uint8_t flag = fileBuf->getRawChar8();
+        // Flag 0x80 marks an erased record: its bytes are leftovers. It keeps
+        // its index (entities refer to records by index) but gets no entry.
+        if ((flag & 0x80) != 0) {
+            names.emplace_back();
+            parsed.emplace_back();
+            continue;
+        }
         std::string name = preR13FixedText(*fileBuf, 32, decoder);
         // off 33: used (signed RS, ignored — header lists "used count"
         // sentinel; libreDWG keeps it for debugging only). R11 only; R10 omits.
@@ -580,6 +589,13 @@ bool dwgReaderR11::readLayerTable(std::uint32_t hdrPos) {
             || !fileBuf->setPosition(offset))
             return false;
         const std::uint8_t flag = fileBuf->getRawChar8();
+        // Flag 0x80 marks an erased record: its bytes are leftovers. It keeps
+        // its index (entities refer to records by index) but gets no entry.
+        if ((flag & 0x80) != 0) {
+            names.emplace_back();
+            parsed.emplace_back();
+            continue;
+        }
         std::string name = preR13FixedText(*fileBuf, 32, decoder);
         if (hasUsed) static_cast<void>(fileBuf->getRawShort16()); // off33 used (R11)
         const std::int16_t color =
@@ -642,6 +658,13 @@ bool dwgReaderR11::readStyleTable(std::uint32_t hdrPos) {
             || !fileBuf->setPosition(offset))
             return false;
         const std::uint8_t flag = fileBuf->getRawChar8();
+        // Flag 0x80 marks an erased record: its bytes are leftovers. It keeps
+        // its index (entities refer to records by index) but gets no entry.
+        if ((flag & 0x80) != 0) {
+            names.emplace_back();
+            parsed.emplace_back();
+            continue;
+        }
         std::string name = preR13FixedText(*fileBuf, 32, decoder);
         if (hasUsed) static_cast<void>(fileBuf->getRawShort16()); // off33 used (R11)
         const double textSize = fileBuf->getRawDouble();
@@ -741,6 +764,12 @@ bool dwgReaderR11::readExtendedNameTable(std::uint32_t hdrPos, bool isDimstyle) 
                 || !fileBuf->setPosition(offset))
                 return false;
             const std::uint8_t flag = fileBuf->getRawChar8();
+            // Flag 0x80 marks an erased record: its bytes are leftovers. It keeps
+            // its index (entities refer to records by index) but gets no entry.
+            if ((flag & 0x80) != 0) {
+                parsed.emplace_back();
+                continue;
+            }
             std::string name = preR13FixedText(*fileBuf, 32, decoder);
             if (!fileBuf->isGood())
                 return false;
@@ -764,6 +793,12 @@ bool dwgReaderR11::readExtendedNameTable(std::uint32_t hdrPos, bool isDimstyle) 
             || !fileBuf->setPosition(offset))
             return false;
         const std::uint8_t flag = fileBuf->getRawChar8();
+        // Flag 0x80 marks an erased record: its bytes are leftovers. It keeps
+        // its index (entities refer to records by index) but gets no entry.
+        if ((flag & 0x80) != 0) {
+            parsed.emplace_back();
+            continue;
+        }
         std::string name = preR13FixedText(*fileBuf, 32, decoder);
         if (!fileBuf->isGood())
             return false;

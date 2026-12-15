@@ -1928,14 +1928,12 @@ bool dwgReader21::captureRawDwgDataSections() {
             || captureSection(it->second, fallbackName, parseDataStorage);
     };
 
-    if (!capture(secEnum::PROTOTYPE, "AcDb:AcDsPrototype_1b", true))
-        return false;
-    if (!capture(secEnum::VBAPROY, "AcDb:VBAProject", false))
-        return false;
-    for (const dwgSectionInfo& section : m_unknownSections) {
-        if (!captureSection(section, nullptr, false))
-            return false;
-    }
+    // Kept only to be written back: one that cannot be decoded is left out
+    // instead of failing the drawing (see dwgReader18).
+    static_cast<void>(capture(secEnum::PROTOTYPE, "AcDb:AcDsPrototype_1b", true));
+    static_cast<void>(capture(secEnum::VBAPROY, "AcDb:VBAProject", false));
+    for (const dwgSectionInfo& section : m_unknownSections)
+        static_cast<void>(captureSection(section, nullptr, false));
     m_rawDwgSections = std::move(stagedRawSections);
     m_dataStorageSections = std::move(stagedDataStorageSections);
     return true;

@@ -8577,8 +8577,9 @@ bool dxfRW::processBlockRecord() {
                     // BricsCAD writes null references in {BLKREFS.
                     if (insertHandle == DRW::NoHandle)
                         break;
+                    // Writers that list each reference twice exist.
                     if (!recordInsertHandles.insert(insertHandle).second)
-                        return setError(DRW::BAD_CODE_PARSED);
+                        break;
                     record.insertHandles.push_back(insertHandle);
                 }
                 break;
@@ -8823,7 +8824,11 @@ bool dxfRW::processTextStyle(){
     std::set<std::uint32_t> seenHandles;
     const auto publishTextStyle = [&]() -> bool {
         // A shape file (flag 1), such as the ltypeshp.shx AutoCAD adds for
-        // complex linetypes, is a STYLE record without a name.
+        // complex linetypes, is a STYLE record without a name. Some writers
+        // drop the flag: an unnamed record is a shape file all the same (no
+        // entity can name it as its style).
+        if (TxtSty.name.empty())
+            TxtSty.flags |= 0x01;
         const bool shapeFile = (TxtSty.flags & 0x01) != 0;
         if (!dxfTableEntryComplete(TxtSty, reader->getSourceVersion(), shapeFile)
             || !TxtSty.validateDxf())
@@ -9280,19 +9285,12 @@ bool dxfRW::processBlock() {
                 || boundary == DxfEntityBoundary::EndBlock)
                 return false;
 
-            const DRW::Version sourceVersion = reader->getSourceVersion();
-            // Minimal modern BLOCK fixtures may omit the optional-looking
-            // owner pair entirely. Once BLOCK carries a BLOCK_RECORD owner,
-            // however, ENDBLK must carry an owner as well. It need not be the
-            // same one: LibreCAD 2.2 wrote the Model_Space owner on the
-            // Paper_Space ENDBLK (issue #2851), and the BLOCK owner governs.
-            const bool requiresOwner = reader->hasSourceVersion()
-                && sourceVersion > DRW::AC1014
-                && block.parentHandle != DRW::NoHandle;
-            // Handles are not required: some writers, e.g. older libdxfrw
-            // versions, omit them for BLOCK/ENDBLK even in R13+ files.
-            if (requiresOwner && !hasEndOwner)
-                return false;
+            // The ENDBLK owner (group 330) is not required, and need not be
+            // the BLOCK one: the BLOCK owner governs. Writers omit it on every
+            // ENDBLK of R2000 files, and LibreCAD 2.2 wrote the Model_Space
+            // owner on the Paper_Space ENDBLK (issue #2851). Handles are not
+            // required either: some writers, e.g. older libdxfrw versions,
+            // omit them for BLOCK/ENDBLK even in R13+ files.
             return boundary == DxfEntityBoundary::NextEntity
                 || boundary == DxfEntityBoundary::EndSection;
         }
