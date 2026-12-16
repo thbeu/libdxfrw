@@ -11410,11 +11410,9 @@ bool DRW_ArcAlignedText::encodeDwg(DRW::Version version, dwgBufferW *buf,
     buf->putBitShort(bitShortFromInt(m_textPosition));
     buf->putBitShort(bitShortFromInt(m_textDirection));
 
-    if (version <= DRW::AC1018)
-        putNullableHardPointerHandle(buf, m_arcHandle);
+    // The arc handle follows the common entity handles (see parseDwg).
     if (!encodeDwgEntHandle(version, buf, handleBuf)) return false;
-    if (version > DRW::AC1018)
-        putNullableHardPointerHandle(handleBuf ? handleBuf : buf, m_arcHandle);
+    putNullableHardPointerHandle(handleBuf ? handleBuf : buf, m_arcHandle);
     return true;
 }
 
@@ -11608,24 +11606,17 @@ bool DRW_ArcAlignedText::parseDwg(DRW::Version version, dwgBuffer *buf, std::uin
     if (!dwgHandleStreamEndBit(*sourceBuf, version, objSize, bs,
                                handleEndBit))
         return fail();
-    // R2004- keeps the arc handle before the common handle stream; R2007+ after.
+    // The arc handle follows the common entity handles in every version.
+    // Read first, it took the owner (R14) or the layer (R2004) and shifted
+    // the rest: block entities failed their owner check, model-space ones
+    // landed on layer 0.
     dwgBuffer handleProbe = buf->forkIndependent();
     std::uint32_t parsedArcHandle = 0;
-    if (version <= DRW::AC1018
-        && proxyEntityHasBits(handleProbe, handleEndBit, 8)) {
-        dwgHandle arcHandle;
-        if (!readBoundedDwgHandle(handleProbe, handleEndBit, 0, false,
-                                  arcHandle))
-            return fail();
-        parsedArcHandle = arcHandle.ref;
-    }
-
     ret = DRW_Entity::parseDwgEntHandle(version, &handleProbe, true,
                                         handleEndBit);
     if (!ret)
         return fail();
-    if (version > DRW::AC1018
-        && proxyEntityHasBits(handleProbe, handleEndBit, 8)) {
+    if (proxyEntityHasBits(handleProbe, handleEndBit, 8)) {
         dwgHandle arcHandle;
         if (!readBoundedDwgHandle(handleProbe, handleEndBit, 0, false,
                                   arcHandle))
@@ -13248,8 +13239,11 @@ bool DRW_Polyline::isDwgVertexCompatible(
     }
     if ((flags & 16) != 0)
         return vertex.dwgSubtype() == DRW_Vertex::DwgSubtype::Mesh;
+    // Some writers store the vertices of a 3D polyline as VERTEX_2D; their
+    // points are just as usable.
     if ((flags & 8) != 0)
-        return vertex.dwgSubtype() == DRW_Vertex::DwgSubtype::Vertex3D;
+        return vertex.dwgSubtype() == DRW_Vertex::DwgSubtype::Vertex3D
+            || vertex.dwgSubtype() == DRW_Vertex::DwgSubtype::Vertex2D;
     return vertex.dwgSubtype() == DRW_Vertex::DwgSubtype::Vertex2D;
 }
 
@@ -21129,16 +21123,6 @@ static bool parseMLeaderAnnotContext(DRW::Version version, dwgBuffer *buf,
     std::int32_t nRoots = 0;
     if (!readBoundedBitLong(*buf, bodyEndBit, nRoots))
         return false;
-    if (nRoots == 0) {
-        if (!proxyEntityHasBits(*buf, bodyEndBit, 7))
-            return false;
-        bool rootCountBits[7] = {};
-        for (bool& rootCountBit : rootCountBits) {
-            if (!readBoundedBit(*buf, bodyEndBit, rootCountBit))
-                return false;
-        }
-        nRoots = rootCountBits[5] ? 2 : 1;
-    }
     if (!isValidCount(nRoots, kMaxMLeaderItems)) return false;
     std::uint64_t minimumRootBits = 0;
     if (!dwgSafety::multiply(static_cast<std::uint64_t>(nRoots), 10,

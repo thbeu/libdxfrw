@@ -61,6 +61,21 @@ bool requiresAggregateDelivery(std::int16_t type) {
     return false;
   }
 }
+
+// An entity that owns staged children: ATTRIBs, VERTEXes and a SEQEND.
+bool isDwgCompoundOwnerType(int type) noexcept {
+  switch (type) {
+  case dwgType::INSERT:
+  case dwgType::MINSERT:
+  case dwgType::POLYLINE_2D:
+  case dwgType::POLYLINE_3D:
+  case dwgType::POLYLINE_PFACE:
+  case dwgType::POLYLINE_MESH:
+    return true;
+  default:
+    return false;
+  }
+}
 } // namespace
 
 dwgReader::DwgEntityOutput::~DwgEntityOutput() = default;
@@ -697,7 +712,10 @@ bool dwgReader::countLegacyChildOrphan(
         return false;
       owner = vertex.parentHandle;
     }
-    if (owner == DRW::NoHandle ||
+    // A null owner is what writers leave in the children of an erased
+    // POLYLINE or INSERT: like an owner the object map lacks, it names
+    // nothing to draw them with.
+    if (owner != DRW::NoHandle &&
         m_dwgSourceFrameIndexes.find(owner) != m_dwgSourceFrameIndexes.end())
       return false;
     if (m_orphanedEntityRejections != std::numeric_limits<std::uint64_t>::max())
@@ -707,6 +725,21 @@ bool dwgReader::countLegacyChildOrphan(
   } catch (...) {
     return false;
   }
+}
+
+void dwgReader::countOrphanedChildGroup(const objHandle *first,
+                                        std::uint32_t owner) noexcept {
+  if (owner != DRW::NoHandle &&
+      m_dwgSourceFrameIndexes.find(owner) != m_dwgSourceFrameIndexes.end() &&
+      m_orphanedGroupOwners.find(owner) == m_orphanedGroupOwners.end())
+    return;
+  if (m_orphanedEntityRejections != std::numeric_limits<std::uint64_t>::max())
+    ++m_orphanedEntityRejections;
+  if (first != nullptr)
+    recordOrphanedEntity(*first, owner,
+                         version <= DRW::AC1015
+                             ? DwgIntegrityAddressSpace::PhysicalFile
+                             : DwgIntegrityAddressSpace::DecodedBuffer);
 }
 
 void dwgReader::recordErasedBlockReference(
@@ -3601,13 +3634,18 @@ void dwgReader::terminalizeOrphanAttribOwner(std::uint32_t owner) {
     return;
   }
   bool complete = true;
+  std::optional<objHandle> first;
   if (orphanIt != m_orphanAttribStates.end()) {
-    for (StagedAttribState &attribute : orphanIt->second.attributes)
+    for (StagedAttribState &attribute : orphanIt->second.attributes) {
+      if (!first && attribute.frame.lease)
+        first = attribute.frame.lease->object;
       complete = abandonStagedFrame(attribute.frame) && complete;
+    }
   }
   if (!complete)
     return;
   if (orphanIt != m_orphanAttribStates.end()) {
+    countOrphanedChildGroup(first ? &*first : nullptr, owner);
     ++m_entityParseFailures;
     m_orphanAttribStates.erase(orphanIt);
   }
@@ -3685,10 +3723,15 @@ void dwgReader::terminalizeOrphanPolylineVertexOwner(std::uint32_t owner) {
     return;
   }
   bool complete = true;
-  for (StagedVertexState &vertex : orphanIt->second.vertices)
+  std::optional<objHandle> first;
+  for (StagedVertexState &vertex : orphanIt->second.vertices) {
+    if (!first && vertex.frame.lease)
+      first = vertex.frame.lease->object;
     complete = abandonStagedFrame(vertex.frame) && complete;
+  }
   if (!complete)
     return;
+  countOrphanedChildGroup(first ? &*first : nullptr, owner);
   ++m_entityParseFailures;
   m_orphanPolylineVertexStates.erase(orphanIt);
 }
@@ -3737,6 +3780,31 @@ dwgReader::DwgMappedEntityOutcome dwgReader::disownChild(std::uint32_t handle) {
   noteDisownedChild(handle);
   rejectPendingGroupsDeclaring(handle);
   return DwgMappedEntityOutcome::Rejected;
+}
+
+dwgReader::DwgMappedEntityOutcome
+dwgReader::disownStrayChild(std::uint32_t handle) {
+  const bool claimed = isClaimedByAnotherGroup(handle);
+  const std::size_t pendingBefore =
+      m_pendingInsertStates.size() + m_pendingPolylineStates.size();
+  const DwgMappedEntityOutcome outcome = disownChild(handle);
+  // A group that declares the child, pending (now rejected with it) or
+  // committed, makes two claims on one child: a real conflict. Otherwise
+  // nothing names it but itself, and it is counted as an orphaned entity.
+  if (!claimed && m_pendingInsertStates.size() +
+                          m_pendingPolylineStates.size() ==
+                      pendingBefore) {
+    if (m_orphanedEntityRejections !=
+        std::numeric_limits<std::uint64_t>::max())
+      ++m_orphanedEntityRejections;
+    if (m_activeEntityFrameLease != nullptr &&
+        m_activeEntityFrameLease->object.handle == handle)
+      recordOrphanedEntity(m_activeEntityFrameLease->object, DRW::NoHandle,
+                           version <= DRW::AC1015
+                               ? DwgIntegrityAddressSpace::PhysicalFile
+                               : DwgIntegrityAddressSpace::DecodedBuffer);
+  }
+  return outcome;
 }
 
 void dwgReader::rejectPendingGroupsDeclaring(std::uint32_t child) {
@@ -4879,14 +4947,14 @@ dwgReader::stagePendingAttribute(std::shared_ptr<DRW_Attrib> attribute,
   // The INSERT it names was published already, with every member it declares:
   // this ATTRIB is not one of them, and no group will ever come for it.
   if (pendingIt == m_pendingInsertStates.end() && isCommittedOwner(owner))
-    return disownChild(attribute->handle);
+    return disownStrayChild(attribute->handle);
   if (pendingIt != m_pendingInsertStates.end()) {
     PendingInsertState &pending = pendingIt->second;
     // The INSERT this ATTRIB names does not declare it: the ATTRIB claims a
     // membership nobody granted. The INSERT is left alone, the ATTRIB is
     // rejected on its own (and so is any group that does declare it).
     if (!isExpectedAttribute(pending.entity, *attribute, version))
-      return disownChild(attribute->handle);
+      return disownStrayChild(attribute->handle);
     if (std::any_of(pending.attributes.cbegin(), pending.attributes.cend(),
                     [&attribute](const StagedAttribState &current) {
                       return current.entity != nullptr &&
@@ -4965,24 +5033,26 @@ dwgReader::stagePendingSeqEnd(std::uint32_t handle, std::uint32_t owner,
     (void)reportDwgFrameTransitionFailure(DwgSourceFrameId{handle});
     return DwgMappedEntityOutcome::Rejected;
   }
-  // The group it names was rejected, or was published already with every
-  // member it declares: the SEQEND can never complete it.
+  // The group it names was rejected: the SEQEND can never complete it.
   if (m_invalidPolylineOwners.find(owner) != m_invalidPolylineOwners.end() ||
-      m_invalidInsertOwners.find(owner) != m_invalidInsertOwners.end() ||
-      isCommittedOwner(owner)) {
+      m_invalidInsertOwners.find(owner) != m_invalidInsertOwners.end()) {
     return disownChild(handle);
   }
+  // The group was published already with every member it declares: a stale
+  // SEQEND left in the file.
+  if (isCommittedOwner(owner))
+    return disownStrayChild(handle);
   const auto pendingIt = m_pendingInsertStates.find(owner);
   // A SEQEND the pending group does not declare claims a membership nobody
   // granted: the group is left alone, the SEQEND is rejected on its own.
   if (pendingIt != m_pendingInsertStates.end() &&
       pendingIt->second.entity.seqendH.ref != handle) {
-    return disownChild(handle);
+    return disownStrayChild(handle);
   }
   const auto polylineIt = m_pendingPolylineStates.find(owner);
   if (polylineIt != m_pendingPolylineStates.end() &&
       polylineIt->second.entity.seqEndH.ref != handle) {
-    return disownChild(handle);
+    return disownStrayChild(handle);
   }
   try {
     reserveGrowth(m_stagedSeqEnds, m_stagedSeqEnds.size() + 1u);
@@ -5453,7 +5523,7 @@ dwgReader::DwgMappedEntityOutcome dwgReader::stagePendingPolylineVertex(
   // The POLYLINE it names was published already with every member it declares:
   // this VERTEX is not one of them, and no group will ever come for it.
   if (pendingIt == m_pendingPolylineStates.end() && isCommittedOwner(owner))
-    return disownChild(handle);
+    return disownStrayChild(handle);
   if (pendingIt != m_pendingPolylineStates.end()) {
     PendingPolylineState &pending = pendingIt->second;
     bool expected = false;
@@ -5468,7 +5538,7 @@ dwgReader::DwgMappedEntityOutcome dwgReader::stagePendingPolylineVertex(
     // membership nobody granted. The POLYLINE is left alone, the VERTEX is
     // rejected on its own (and so is any group that does declare it).
     if (!expected)
-      return disownChild(handle);
+      return disownStrayChild(handle);
 
     // Declared by the POLYLINE it names and by another pending POLYLINE as
     // well: two declarations of one child, which no group can win.
@@ -10483,6 +10553,13 @@ bool dwgReader::readDwgEntityWithOutput(dwgBuffer *dbuf, objHandle &obj,
                   std::numeric_limits<std::uint64_t>::max())
                 ++m_orphanedEntityRejections;
               recordOrphanedEntity(obj, owner, offsetSpace);
+              if (isDwgCompoundOwnerType(oType)) {
+                try {
+                  m_orphanedGroupOwners.insert(obj.handle);
+                } catch (...) {
+                  // Its children are then counted as failures instead.
+                }
+              }
             } else {
               parsedEntityOwnerMismatch = true;
             }

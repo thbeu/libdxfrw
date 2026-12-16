@@ -635,10 +635,13 @@ public:
     /// failed. Zero on a clean load. Surface next to getEntityParseFailures
     /// so users know the drawing was not read as a clean one.
     size_t getDanglingBlockRecords() const;
-    /// Entities skipped because the block record that owned them no longer
-    /// exists (the leftovers of an erased block, typically an anonymous
-    /// dimension block's BLOCK, ENDBLK and contents). Each is also counted by
-    /// getEntityParseFailures.
+    /// Entities skipped because nothing that is drawn owns them: the
+    /// leftovers of an erased block (typically an anonymous dimension
+    /// block's BLOCK, ENDBLK and contents), entities a block's entity list
+    /// does not hold, the ATTRIBs, VERTEXes and SEQENDs of an erased or such
+    /// orphaned INSERT or POLYLINE (or with a null owner), and stale ones
+    /// that name an owner which does not declare them. Each is also counted
+    /// by getEntityParseFailures.
     size_t getOrphanedEntities() const;
     /// Object-section frames skipped because they belong to nothing: the
     /// BLOCK and ENDBLK of an erased block record or of an older definition

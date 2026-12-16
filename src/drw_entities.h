@@ -2308,7 +2308,9 @@ public:
 class DRW_Hatch : public DRW_Point {
     SETENTFRIENDS
 public:
-    static constexpr std::int32_t kMaxDxfItems = 10000;
+    // Boundary loops of GIS hatches have tens of thousands of edges; the DWG
+    // counts are also bounded by the object size.
+    static constexpr std::int32_t kMaxDxfItems = 1000000;
 
     DRW_Hatch() {
         eType = DRW::HATCH;

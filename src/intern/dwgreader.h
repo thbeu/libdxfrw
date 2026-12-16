@@ -667,6 +667,13 @@ protected:
   bool countLegacyChildOrphan(const objHandle &object, dwgBuffer &body,
                               std::uint32_t bodyBits, bool isSeqEnd,
                               DwgIntegrityAddressSpace offsetSpace) noexcept;
+  // A group of staged ATTRIBs or VERTEXes whose owner never came: when the
+  // object map lacks the owner (or it is null), the owner was erased, and
+  // when the sweep rejected the owner as an orphaned entity, it belongs
+  // nowhere; either way the group is counted as one orphaned entity, as by
+  // countLegacyChildOrphan. `first` is the group's first frame, if known.
+  void countOrphanedChildGroup(const objHandle *first,
+                               std::uint32_t owner) noexcept;
   void recordErasedBlockReference(const objHandle &object,
                                   std::uint32_t blockRecordHandle,
                                   DwgIntegrityAddressSpace offsetSpace) noexcept;
@@ -1174,6 +1181,9 @@ protected:
   //! group that does declare it is rejected whole (a declared child that names
   //! a foreign owner). Returns Rejected, for the stager that found the child.
   [[nodiscard]] DwgMappedEntityOutcome disownChild(std::uint32_t handle);
+  // Like disownChild, for a child that names an owner which does not declare
+  // it: counted as an orphaned entity unless a pending group declares it.
+  [[nodiscard]] DwgMappedEntityOutcome disownStrayChild(std::uint32_t handle);
   //! Reject the pending groups that declare `child`, each as a group with a
   //! child that names a foreign owner. The group whose aggregate is running
   //! (m_aggregatingGroup) is left to its aggregate, which recognizes the child
@@ -1405,6 +1415,9 @@ protected:
   // detached source node together until one parent reaches a terminal result.
   std::unordered_map<std::uint32_t, PendingInsertState> m_pendingInsertStates;
   std::unordered_map<std::uint32_t, OrphanAttribState> m_orphanAttribStates;
+  // INSERTs and POLYLINEs the sweep rejected as orphaned entities: the
+  // children staged for them are orphaned too.
+  std::unordered_set<std::uint32_t> m_orphanedGroupOwners;
   std::unordered_map<std::uint32_t, PendingPolylineState>
       m_pendingPolylineStates;
   std::unordered_map<std::uint32_t, OrphanPolylineVertexState>
